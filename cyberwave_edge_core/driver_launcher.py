@@ -30,6 +30,46 @@ from .docker_helpers import (
 logger = logging.getLogger(__name__)
 
 
+# NVIDIA_VISIBLE_DEVICES is what the NVIDIA container runtime keys on: CUDA and
+# L4T base images bake it in, and a driver can declare it in its compose service.
+# Without it the runtime hook injects nothing, so selecting the runtime only adds
+# a way to fail on a host whose toolkit is installed but broken.
+_NVIDIA_VISIBLE_DEVICES_OFF = frozenset({"", "void"})
+
+
+def container_requests_nvidia_gpu(env: dict[str, str]) -> bool:
+    """True when the container's environment opts in to the NVIDIA runtime hook."""
+    value = env.get("NVIDIA_VISIBLE_DEVICES")
+    return value is not None and value.strip().lower() not in _NVIDIA_VISIBLE_DEVICES_OFF
+
+
+def driver_gpu_args(
+    *,
+    runtime_available: bool,
+    default_runtime: bool,
+    gpu_capable: bool,
+    gpu_spec: Optional[str] = None,
+) -> list[str]:
+    """Docker args giving a ``prefer_gpu`` driver the NVIDIA runtime.
+
+    * nvidia is the daemon default: request the GPU as before.
+    * runc is the default: select the runtime explicitly, but only for a
+      container that is GPU-capable (see :func:`container_requests_nvidia_gpu`).
+      The implicit ``"all"`` spec is left to the runtime hook, which Jetson's CSV
+      mode needs; only an explicit device selection becomes ``--gpus``.
+    """
+    if not runtime_available:
+        return []
+    if default_runtime:
+        return ["--runtime", "nvidia", "--gpus", gpu_spec or "all"]
+    if not gpu_capable:
+        return []
+    args = ["--runtime", "nvidia"]
+    if gpu_spec and gpu_spec != "all":
+        args += ["--gpus", gpu_spec]
+    return args
+
+
 def _startup():
     from . import startup as _startup_mod
 
@@ -1134,30 +1174,43 @@ def _run_docker_image(
 
     gpu_args: list[str] = []
     if prefer_gpu and platform.system() == "Linux":
-        from .docker_helpers import docker_has_nvidia_default_runtime, docker_has_nvidia_runtime
+        from .docker_helpers import (
+            docker_has_nvidia_default_runtime,
+            docker_has_nvidia_runtime,
+            docker_image_env,
+        )
 
-        if docker_has_nvidia_runtime() and docker_has_nvidia_default_runtime():
-            gpu_value = gpu_spec or "all"
-            gpu_args = ["--gpus", gpu_value]
-            logger.info(
-                "NVIDIA runtime detected with default daemon config — "
-                "enabling GPU passthrough (--gpus %s) for %s",
-                gpu_value,
-                container_name,
+        runtime_available = docker_has_nvidia_runtime()
+        default_runtime = runtime_available and docker_has_nvidia_default_runtime()
+        # Only a runc-default host needs the image ENV; skip the inspect otherwise.
+        gpu_capable = (
+            runtime_available
+            and not default_runtime
+            and container_requests_nvidia_gpu(
+                {
+                    **docker_image_env(image),
+                    **host_env,
+                    **explicit_params_env,
+                    **container_env,
+                }
             )
-        elif docker_has_nvidia_runtime():
+        )
+        gpu_args = driver_gpu_args(
+            runtime_available=runtime_available,
+            default_runtime=default_runtime,
+            gpu_capable=gpu_capable,
+            gpu_spec=gpu_spec,
+        )
+        if gpu_args:
+            logger.info("NVIDIA runtime enabled for %s (%s)", container_name, " ".join(gpu_args))
+        elif runtime_available:
             logger.info(
-                "NVIDIA runtime is available but not the default in "
-                "/etc/docker/daemon.json — skipping --gpus for %s. "
-                "Set \"default-runtime\": \"nvidia\" in "
-                "/etc/docker/daemon.json to enable GPU passthrough.",
+                "NVIDIA runtime is available but not the Docker default and %s does not "
+                "set NVIDIA_VISIBLE_DEVICES; starting it on the default runtime",
                 container_name,
             )
         else:
-            logger.debug(
-                "prefer_gpu is set for %s but no NVIDIA runtime found",
-                container_name,
-            )
+            logger.warning("prefer_gpu is set for %s but no NVIDIA runtime found", container_name)
 
     # De-duplicate environment variables across driver-metadata ``params`` and
     # edge-injected ``env_vars``. Driver metadata sometimes hardcodes connection

@@ -532,12 +532,14 @@ For the worker image, Edge Core also rewrites the tag to point at the accelerato
 
 If the accelerator-specific tag cannot be pulled (e.g. the sibling isn't published for your channel yet), Edge Core falls back to the base tag and logs the demotion — the worker still comes up, just on CPU.
 
-**Driver GPU passthrough** is opt-in via asset metadata. When a driver's config includes `"prefer_gpu": true` and the host has:
+**Driver GPU passthrough** is opt-in via asset metadata (`"prefer_gpu": true`). When the host has the NVIDIA container runtime (`docker info` reports `nvidia`):
 
-1. NVIDIA container runtime available (`docker info` reports `nvidia`), **and**
-2. `nvidia` set as the default runtime in `/etc/docker/daemon.json`
+- **`nvidia` is the default runtime** in `/etc/docker/daemon.json`: Edge Core passes `--runtime nvidia --gpus <gpu>` for every `prefer_gpu` driver.
+- **The default is `runc`**: Edge Core passes `--runtime nvidia` only when the container is GPU-capable, meaning `NVIDIA_VISIBLE_DEVICES` is set (and not `void`) in the image `ENV` or in the service's `environment`. CUDA and L4T base images set it. Other drivers keep starting on `runc`, so a host with a broken NVIDIA toolkit still runs them. `--gpus` is added only for an explicit device selection; the implicit `all` is left to the runtime hook, which Jetson's CSV mode needs.
 
-…Edge Core passes `--gpus` to the driver container. The optional `"gpu"` field controls which GPUs are exposed:
+Without the NVIDIA runtime, no GPU flags are passed.
+
+The optional `"gpu"` field controls which GPUs are exposed (as `--gpus`, see above):
 
 | `gpu` value | Docker flag | Use case |
 |---|---|---|
