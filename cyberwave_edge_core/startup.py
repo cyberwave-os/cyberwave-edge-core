@@ -3994,6 +3994,57 @@ def load_selected_twin_uuids() -> Optional[list[str]]:
     return list(dict.fromkeys(str(u).strip() for u in raw if isinstance(u, str) and u.strip()))
 
 
+# How often each twin is checked against the API by ``_drop_missing_twins``.
+_TWIN_EXISTENCE_CHECK_INTERVAL_SECONDS = 300.0
+# Twin UUID -> (monotonic time of its last check, whether the API answered 404).
+_TWIN_EXISTENCE_CHECKS: dict[str, tuple[float, bool]] = {}
+
+
+def _twin_found(token: str, twin_uuid: str) -> Optional[bool]:
+    """Whether the API returns *twin_uuid*: False on a 404, None when it gave no verdict."""
+    base_url = get_runtime_env_var("CYBERWAVE_BASE_URL", DEFAULT_API_URL) or DEFAULT_API_URL
+    try:
+        Cyberwave(base_url=base_url, api_key=token).twins.get_raw(twin_uuid)
+    except Exception as exc:
+        if _first_http_status(exc) == 404:
+            return False
+        note_twin_call_failure(exc)
+        logger.debug("Could not check whether twin %s exists: %s", twin_uuid, exc)
+        return None
+    return True
+
+
+def _drop_missing_twins(token: str, twin_uuids: list[str]) -> list[str]:
+    """*twin_uuids* without the twins the API answers 404 for.
+
+    A deleted twin stays in ``environment.json``, and the broker ACL refuses
+    every topic of a twin that is gone. Each twin is checked again every few
+    minutes, so one deleted while edge-core runs drops out and a restored one
+    comes back. A check that gets no verdict keeps the last one.
+    """
+    now = time.monotonic()
+    kept: list[str] = []
+    for twin_uuid in twin_uuids:
+        checked_at, missing = _TWIN_EXISTENCE_CHECKS.get(twin_uuid, (None, False))
+        due = checked_at is None or now - checked_at >= _TWIN_EXISTENCE_CHECK_INTERVAL_SECONDS
+        if due and not cloud_reconciliation_paused():
+            found = _twin_found(token, twin_uuid)
+            if found is False and not missing:
+                logger.warning(
+                    "Twin %s no longer exists; edge-core stops using it. "
+                    "Select this edge's twins again or re-pair it.",
+                    twin_uuid,
+                )
+            elif found and missing:
+                logger.info("Twin %s exists again; edge-core uses it again", twin_uuid)
+            if found is not None:
+                missing = not found
+            _TWIN_EXISTENCE_CHECKS[twin_uuid] = (now, missing)
+        if not missing:
+            kept.append(twin_uuid)
+    return kept
+
+
 def _resolve_worker_sync_twin_uuids(
     token: str,
     environment_uuid: str,
@@ -4002,13 +4053,36 @@ def _resolve_worker_sync_twin_uuids(
     """Twin UUIDs to pull workflow workers for.
 
     The operator's selection in ``environment.json`` wins when present (incl.
-    an explicit empty list). Falls back to fingerprint metadata discovery
-    only for legacy installs missing the field.
+    an explicit empty list), less the twins the API no longer returns. Falls
+    back to fingerprint metadata discovery only for legacy installs missing
+    the field.
     """
     selected = load_selected_twin_uuids()
     if selected is not None:
-        return selected
+        return _drop_missing_twins(token, selected)
     return _list_linked_twin_uuids_for_fingerprint(token, environment_uuid, fingerprint)
+
+
+def _worker_health_topic(prefix: str, twin_uuid: str) -> str:
+    return f"{prefix}cyberwave/twin/{twin_uuid}/worker_health"
+
+
+def _publish_health_on_first_live_twin(
+    token: str, twin_uuids: list[str], prefix: str, publish: Callable[[str, bytes], Any]
+) -> Callable[[str, bytes], None]:
+    """*publish* on the health topic of the first of *twin_uuids* that still exists.
+
+    The watcher is built once, so the topic it passes would stay on a twin
+    deleted later, which the broker refuses. The topic is re-picked on each
+    call instead, and nothing is published once none of the twins exists.
+    """
+
+    def gated(_topic: str, payload: bytes) -> None:
+        live = _drop_missing_twins(token, twin_uuids)
+        if live:
+            publish(_worker_health_topic(prefix, live[0]), payload)
+
+    return gated
 
 
 def _build_host_metrics_provider(
@@ -8065,10 +8139,22 @@ def reconcile_worker_sync() -> dict[str, int]:
         logger.exception("Could not list linked twins for worker sync reconcile")
         return {"written": 0, "removed": 0, "unchanged": 0, "errors": 1}
 
-    if not twin_uuids:
-        return {"written": 0, "removed": 0, "unchanged": 0, "errors": 0}
-
     base_url = get_runtime_env_var("CYBERWAVE_BASE_URL", DEFAULT_API_URL) or DEFAULT_API_URL
+    if not twin_uuids:
+        if not load_selected_twin_uuids():
+            return {"written": 0, "removed": 0, "unchanged": 0, "errors": 0}
+        # Every selected twin is deleted, so no sync claims the workers left
+        # behind: sweep them with nothing expected (two strikes still apply).
+        from cyberwave_edge_core.edge_sync_client import EdgeSyncClient
+
+        removed = EdgeSyncClient(
+            workers_dir=CONFIG_DIR / "workers",
+            base_url=base_url,
+            token=token,
+            previously_missing=_WORKER_SYNC_PREVIOUSLY_MISSING,
+        ).cleanup_stale(set())
+        return {"written": 0, "removed": len(removed), "unchanged": 0, "errors": 0}
+
     per_twin = _sync_workers_for_twins(
         token=token,
         twin_uuids=twin_uuids,
@@ -8985,8 +9071,10 @@ def _reconcile_worker_watcher(
                 cw_mqtt = _get_shared_mqtt_client(token)
                 if cw_mqtt and getattr(cw_mqtt, "mqtt", None):
                     prefix = cw_mqtt.mqtt.topic_prefix
-                    mqtt_health_topic = f"{prefix}cyberwave/twin/{twin_uuids[0]}/worker_health"
-                    mqtt_publish = cw_mqtt.mqtt.publish
+                    mqtt_health_topic = _worker_health_topic(prefix, twin_uuids[0])
+                    mqtt_publish = _publish_health_on_first_live_twin(
+                        token, twin_uuids, prefix, cw_mqtt.mqtt.publish
+                    )
             except Exception:
                 logger.debug("Could not set up MQTT for worker health publishing")
 

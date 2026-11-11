@@ -7,7 +7,7 @@ Covers:
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -126,6 +126,26 @@ class TestReconcileWorkerWatcher:
 
         assert kwargs["mqtt_health_topic"] == "cyberwave/twin/twin-a/worker_health"
         assert kwargs["mqtt_publish"] is not None
+
+    def test_worker_health_moves_to_the_next_twin_and_stops_when_none_is_left(
+        self, monkeypatch, tmp_path
+    ):
+        verdict = {"twin-a": True, "twin-b": True}
+        monkeypatch.setattr(startup, "_twin_found", lambda token, twin: verdict[twin])
+        monkeypatch.setattr(startup, "_TWIN_EXISTENCE_CHECK_INTERVAL_SECONDS", 0.0)
+        kwargs, get_client = self._create_watcher(monkeypatch, tmp_path, ["twin-a", "twin-b"])
+        publish = get_client.return_value.mqtt.publish
+
+        kwargs["mqtt_publish"](kwargs["mqtt_health_topic"], b"{}")
+        verdict["twin-a"] = False
+        kwargs["mqtt_publish"](kwargs["mqtt_health_topic"], b"{}")
+        verdict["twin-b"] = False
+        kwargs["mqtt_publish"](kwargs["mqtt_health_topic"], b"{}")
+
+        assert publish.call_args_list == [
+            call("cyberwave/twin/twin-a/worker_health", b"{}"),
+            call("cyberwave/twin/twin-b/worker_health", b"{}"),
+        ]
 
     def test_edge_without_twins_publishes_no_worker_health(self, monkeypatch, tmp_path):
         # The environment UUID is no twin, so the ACL denied every publish on it.

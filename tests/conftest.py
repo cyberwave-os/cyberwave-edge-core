@@ -51,3 +51,4 @@ def _closed_cloud_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(startup, "_last_degraded_retry_at", None)
     monkeypatch.setattr(startup, "_shared_mqtt_was_connected", None)
     monkeypatch.setattr(startup, "_FLAP_STOPPED", {})
+    monkeypatch.setattr(startup, "_TWIN_EXISTENCE_CHECKS", {})

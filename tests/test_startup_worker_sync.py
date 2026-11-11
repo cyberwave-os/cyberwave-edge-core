@@ -80,16 +80,44 @@ class TestReconcileWorkerSync:
         result = startup.reconcile_worker_sync()
         assert result == {"written": 0, "removed": 0, "unchanged": 0, "errors": 1}
 
-    def test_returns_zeros_when_no_twins_linked(self, monkeypatch):
+    def test_returns_zeros_when_no_twins_linked(self, monkeypatch, tmp_path):
         monkeypatch.setattr(startup, "load_token", lambda: "tok")
         monkeypatch.setattr(startup, "load_environment_uuid", lambda: "env-uuid")
         monkeypatch.setattr(startup, "get_or_create_fingerprint", lambda: "fp")
+        monkeypatch.setattr(startup, "load_selected_twin_uuids", lambda: [])
         monkeypatch.setattr(
             startup,
             "_resolve_worker_sync_twin_uuids",
             lambda *a: [],
         )
+        monkeypatch.setattr(startup, "CONFIG_DIR", tmp_path)
+        monkeypatch.setattr(startup, "_WORKER_SYNC_PREVIOUSLY_MISSING", set())
+        (tmp_path / "workers").mkdir()
+        (tmp_path / "workers" / "wf_old.py").write_text("x")
+
         assert startup.reconcile_worker_sync() == _ZERO_SUMMARY
+        assert startup.reconcile_worker_sync() == _ZERO_SUMMARY
+        assert (tmp_path / "workers" / "wf_old.py").exists()
+
+    def test_sweeps_workers_once_every_selected_twin_is_deleted(self, monkeypatch, tmp_path):
+        # No twin is left to claim them on edge-sync, so nothing else removes them.
+        monkeypatch.setattr(startup, "load_token", lambda: "tok")
+        monkeypatch.setattr(startup, "load_environment_uuid", lambda: "env-uuid")
+        monkeypatch.setattr(startup, "get_or_create_fingerprint", lambda: "fp")
+        monkeypatch.setattr(startup, "load_selected_twin_uuids", lambda: ["twin-gone"])
+        monkeypatch.setattr(startup, "_twin_found", lambda token, twin: False)
+        monkeypatch.setattr(startup, "CONFIG_DIR", tmp_path)
+        monkeypatch.setattr(startup, "_WORKER_SYNC_PREVIOUSLY_MISSING", set())
+        sync = MagicMock()
+        monkeypatch.setattr(startup, "_sync_workers_for_twins", sync)
+        (tmp_path / "workers").mkdir()
+        (tmp_path / "workers" / "wf_old.py").write_text("x")
+
+        assert startup.reconcile_worker_sync() == _ZERO_SUMMARY
+        assert (tmp_path / "workers" / "wf_old.py").exists()
+        assert startup.reconcile_worker_sync() == {**_ZERO_SUMMARY, "removed": 1}
+        assert not (tmp_path / "workers" / "wf_old.py").exists()
+        sync.assert_not_called()
 
     def test_aggregates_per_twin_results(self, monkeypatch, tmp_path):
         monkeypatch.setattr(startup, "load_token", lambda: "tok")
@@ -415,12 +443,19 @@ class TestResolveWorkerSyncTwinUuids:
 
     def test_selected_list_wins_over_fingerprint_discovery(self, monkeypatch):
         monkeypatch.setattr(startup, "load_selected_twin_uuids", lambda: ["twin-picked"])
+        monkeypatch.setattr(startup, "_twin_found", lambda token, twin: True)
         monkeypatch.setattr(
             startup,
             "_list_linked_twin_uuids_for_fingerprint",
             lambda *a: ["twin-from-metadata"],
         )
         assert startup._resolve_worker_sync_twin_uuids("tok", "env-uuid", "fp") == ["twin-picked"]
+
+    def test_drops_selected_twins_the_api_no_longer_returns(self, monkeypatch):
+        monkeypatch.setattr(startup, "load_selected_twin_uuids", lambda: ["twin-gone", "twin-ok"])
+        monkeypatch.setattr(startup, "_twin_found", lambda token, twin: twin != "twin-gone")
+
+        assert startup._resolve_worker_sync_twin_uuids("tok", "env-uuid", "fp") == ["twin-ok"]
 
     def test_explicit_empty_selection_blocks_fallback(self, monkeypatch):
         """Empty selection means "user picked nothing" — don't resurrect the
@@ -442,3 +477,86 @@ class TestResolveWorkerSyncTwinUuids:
             lambda token, env, fp: ["twin-legacy"],
         )
         assert startup._resolve_worker_sync_twin_uuids("tok", "env-uuid", "fp") == ["twin-legacy"]
+
+
+class TestDropMissingTwins:
+    """A twin deleted after it was selected stays in environment.json; the API decides."""
+
+    @pytest.fixture
+    def found(self, monkeypatch):
+        """Stub the API check; ``found.verdicts`` maps twin to its answer (default: found)."""
+        stub = MagicMock(side_effect=lambda token, twin: stub.verdicts.get(twin, True))
+        stub.verdicts = {}
+        monkeypatch.setattr(startup, "_twin_found", stub)
+        return stub
+
+    def test_drops_a_twin_the_api_answers_404_for_and_warns_once(self, found, caplog, monkeypatch):
+        monkeypatch.setattr(startup, "_TWIN_EXISTENCE_CHECK_INTERVAL_SECONDS", 0.0)
+        found.verdicts["twin-gone"] = False
+
+        with caplog.at_level("WARNING", logger=startup.logger.name):
+            assert startup._drop_missing_twins("tok", ["twin-gone", "twin-ok"]) == ["twin-ok"]
+            assert startup._drop_missing_twins("tok", ["twin-gone"]) == []
+
+        assert found.call_count == 3
+
+        warnings = [r for r in caplog.records if "twin-gone" in r.getMessage()]
+        assert len(warnings) == 1
+
+    def test_checks_each_twin_once_per_interval(self, found):
+        startup._drop_missing_twins("tok", ["twin-a"])
+        startup._drop_missing_twins("tok", ["twin-a"])
+
+        assert found.call_count == 1
+
+    def test_a_twin_deleted_later_drops_out_and_a_restored_one_comes_back(self, found, monkeypatch):
+        monkeypatch.setattr(startup, "_TWIN_EXISTENCE_CHECK_INTERVAL_SECONDS", 0.0)
+        assert startup._drop_missing_twins("tok", ["twin-a"]) == ["twin-a"]
+
+        found.verdicts["twin-a"] = False
+        assert startup._drop_missing_twins("tok", ["twin-a"]) == []
+
+        found.verdicts["twin-a"] = True
+        assert startup._drop_missing_twins("tok", ["twin-a"]) == ["twin-a"]
+
+    def test_a_check_without_a_verdict_keeps_the_last_one(self, found, monkeypatch):
+        monkeypatch.setattr(startup, "_TWIN_EXISTENCE_CHECK_INTERVAL_SECONDS", 0.0)
+        found.verdicts["twin-a"] = None
+        assert startup._drop_missing_twins("tok", ["twin-a"]) == ["twin-a"]
+
+        found.verdicts["twin-a"] = False
+        startup._drop_missing_twins("tok", ["twin-a"])
+        found.verdicts["twin-a"] = None
+        assert startup._drop_missing_twins("tok", ["twin-a"]) == []
+
+    def test_skips_the_check_while_the_backend_is_unreachable(self, found, monkeypatch):
+        monkeypatch.setattr(startup, "cloud_reconciliation_paused", lambda: True)
+
+        assert startup._drop_missing_twins("tok", ["twin-a"]) == ["twin-a"]
+        found.assert_not_called()
+
+
+class TestTwinFound:
+    """Only a 404 means the twin is gone; any other failure gives no verdict."""
+
+    def _client(self, monkeypatch, get_raw):
+        client = MagicMock()
+        client.twins.get_raw.side_effect = get_raw
+        monkeypatch.setattr(startup, "Cyberwave", lambda **kwargs: client)
+
+    def test_found(self, monkeypatch):
+        self._client(monkeypatch, lambda twin: {"uuid": twin})
+        assert startup._twin_found("tok", "twin-a") is True
+
+    @pytest.mark.parametrize(
+        ("status", "verdict"), [(404, False), (403, None), (500, None), (None, None)]
+    )
+    def test_failures(self, monkeypatch, status, verdict):
+        error = RuntimeError("boom")
+        error.status_code = status  # type: ignore[attr-defined]
+
+        def get_raw(twin):
+            raise error
+
+        self._client(monkeypatch, get_raw)
+        assert startup._twin_found("tok", "twin-a") is verdict
