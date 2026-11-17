@@ -309,6 +309,27 @@ def _get_best_driver_image_and_params(
     return _extract(driver_name, driver_config)
 
 
+# Parent drivers that open their docked camera children themselves and publish
+# them under the child twin UUIDs listed in ``CYBERWAVE_CHILD_TWIN_UUIDS``.
+# Anchored on the repository and closed by a tag, a digest or the end of the
+# reference, so ``cyberwaveos/so101-driver-extra`` does not match.
+_CAMERA_CHILD_MANAGING_DRIVER_IMAGE_RE = re.compile(
+    r"^(?:docker\.io/)?cyberwaveos/(?:so101-driver|openarm-driver)(?::|@|$)"
+)
+
+
+def driver_image_manages_camera_children(image: Optional[str]) -> bool:
+    """Whether the driver *image* manages its docked camera children.
+
+    Only SO101 and OpenArm do. Every other parent driver ignores
+    ``CYBERWAVE_CHILD_TWIN_UUIDS``, so a camera docked to it has to run its
+    own image or it never streams (CYB-4171).
+    """
+    if not isinstance(image, str):
+        return False
+    return _CAMERA_CHILD_MANAGING_DRIVER_IMAGE_RE.match(image.strip()) is not None
+
+
 # ---------------------------------------------------------------------------
 # Multi-container service support
 # ---------------------------------------------------------------------------

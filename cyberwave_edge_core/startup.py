@@ -3926,6 +3926,40 @@ def _persist_twin_json_for_driver(twin: Any, twin_uuid: str, asset: Any) -> None
     write_or_update_twin_json_file(twin_uuid, twin_data, asset_data)
 
 
+def _selected_driver_image_for_twin(
+    twin_uuid: str,
+    twin_metadata: dict,
+    asset: Any,
+    *,
+    child_registry_ids: set[str],
+    driver_overrides: dict[str, str],
+) -> str:
+    """The driver image the launch pass selects for a twin, or ``""``.
+
+    Same precedence as that pass: a local override, then the profile the twin's
+    (or else the asset's) ``drivers`` resolve to, children's registry IDs
+    included. No pull and no tag rewrite: callers match the repository only.
+    """
+    override = driver_overrides.get(twin_uuid)
+    if override:
+        return override
+    drivers = twin_metadata.get("drivers")
+    if not drivers:
+        asset_metadata = getattr(asset, "metadata", None) or {}
+        if isinstance(asset_metadata, dict):
+            drivers = asset_metadata.get("drivers")
+    if not isinstance(drivers, dict) or not drivers:
+        return ""
+    try:
+        image, _params, _prefer_gpu, _gpu = _get_best_driver_image_and_params(
+            drivers, child_registry_ids=child_registry_ids
+        )
+    except ValueError:
+        # An inline ``services`` profile has no single image.
+        return ""
+    return image
+
+
 def _is_legacy_edge_configs_map(edge_configs: dict[str, Any]) -> bool:
     """Return True for legacy edge_configs maps keyed by fingerprint."""
     if not edge_configs:
@@ -4524,6 +4558,7 @@ def fetch_and_run_twin_drivers(
         return []
 
     linked_twin_uuids: set[str] = set()
+    twin_metadata_by_uuid: dict[str, dict] = {}
     assets_by_twin_uuid: dict[str, Any] = {}
     attach_to_by_twin_uuid: dict[str, str] = {}
     camera_children_by_parent: dict[str, list[str]] = {}
@@ -4538,6 +4573,7 @@ def fetch_and_run_twin_drivers(
         if twin_metadata.get("edge_fingerprint") != fingerprint:
             continue
         linked_twin_uuids.add(twin_uuid)
+        twin_metadata_by_uuid[twin_uuid] = twin_metadata
 
         attach_to = _resolve_attach_to_twin_uuid(client, twin, twin_metadata)
         if attach_to:
@@ -4565,10 +4601,38 @@ def fetch_and_run_twin_drivers(
         if attach_to and _twin_has_rgb_sensor(asset):
             camera_children_by_parent.setdefault(attach_to, []).append(twin_uuid)
 
-    child_camera_twin_uuid_set = {
+    # Docking is a scene relationship, not driver ownership. A docked camera is
+    # left to its parent only when the parent's selected image opens camera
+    # children itself (SO101, OpenArm); any other parent ignores
+    # CYBERWAVE_CHILD_TWIN_UUIDS, so the camera runs its own image. CYB-4171.
+    driver_overrides = load_driver_overrides()
+    parent_managed_cameras_by_parent: dict[str, list[str]] = {}
+    independent_docked_camera_uuids: set[str] = set()
+    for parent_uuid, child_uuids in camera_children_by_parent.items():
+        if parent_uuid not in linked_twin_uuids:
+            continue
+        child_uuids = list(dict.fromkeys(child_uuids))
+        parent_image = _selected_driver_image_for_twin(
+            parent_uuid,
+            twin_metadata_by_uuid.get(parent_uuid, {}),
+            assets_by_twin_uuid.get(parent_uuid),
+            child_registry_ids=child_registry_ids_by_parent.get(parent_uuid, set()),
+            driver_overrides=driver_overrides,
+        )
+        if driver_image_manages_camera_children(parent_image):
+            parent_managed_cameras_by_parent[parent_uuid] = child_uuids
+        else:
+            independent_docked_camera_uuids.update(child_uuids)
+            logger.info(
+                "Parent twin %s driver image %r does not manage camera children; "
+                "docked camera twin(s) %s will launch their own driver",
+                parent_uuid,
+                parent_image or None,
+                ",".join(child_uuids),
+            )
+    parent_managed_camera_uuids = {
         child_uuid
-        for parent_uuid, child_uuids in camera_children_by_parent.items()
-        if parent_uuid in linked_twin_uuids
+        for child_uuids in parent_managed_cameras_by_parent.values()
         for child_uuid in child_uuids
     }
 
@@ -4589,7 +4653,8 @@ def fetch_and_run_twin_drivers(
         if twin_metadata.get("edge_fingerprint") != fingerprint:
             continue
         # A twin attached to a revived one is kept too: this pass writes the
-        # child JSON the relaunched parent reads, and a child owns no container.
+        # child JSON the relaunched parent reads. A parent-managed child owns no
+        # container; an independent docked camera stops after its JSON write.
         scope_twins = (twin_uuid, attach_to_by_twin_uuid.get(twin_uuid))
         if only_container_names is not None and not any(
             _container_is_twins(name, uuid)
@@ -4685,9 +4750,9 @@ def fetch_and_run_twin_drivers(
             if attach_to:
                 attach_to_by_twin_uuid[twin_uuid] = attach_to
 
-        if twin_uuid in child_camera_twin_uuid_set and attach_to in linked_twin_uuids:
+        if twin_uuid in parent_managed_camera_uuids:
             logger.info(
-                "Twin '%s' (%s) is a child camera of parent twin %s; "
+                "Twin '%s' (%s) is a child camera managed by parent twin %s's driver; "
                 "writing JSON and skipping dedicated driver startup",
                 twin.name,
                 twin_uuid,
@@ -4705,7 +4770,14 @@ def fetch_and_run_twin_drivers(
         if not drivers:
             drivers = asset_metadata.get("drivers")
             if not drivers:
-                if attach_to:
+                if twin_uuid in independent_docked_camera_uuids:
+                    # Its parent's driver does not manage cameras, so nothing reads
+                    # this JSON: without a driver of its own the camera cannot stream.
+                    _persist_twin_json_for_driver(twin, twin_uuid, asset)
+                    if only_container_names is not None:
+                        # In scope only for its parent's revival; the full pass alerts.
+                        continue
+                elif attach_to:
                     logger.info(
                         "Twin '%s' has no driver but is attached to %s; "
                         "writing JSON for parent driver to use",
@@ -4740,11 +4812,25 @@ def fetch_and_run_twin_drivers(
                     twin.name,
                 )
         _persist_twin_json_for_driver(twin, twin_uuid, asset)
+        if twin_uuid in independent_docked_camera_uuids:
+            if only_container_names is not None and not any(
+                _container_is_twins(name, twin_uuid) for name in only_container_names
+            ):
+                # In scope only for its parent's revival: its JSON is fresh and its
+                # own container is not being relaunched, so pull and alert nothing.
+                continue
+            logger.info(
+                "Twin '%s' (%s) is a child camera docked to parent twin %s; "
+                "launching its own driver independently",
+                twin.name,
+                twin_uuid,
+                attach_to,
+            )
 
-        child_camera_uuids = list(dict.fromkeys(camera_children_by_parent.get(twin_uuid, [])))
+        child_camera_uuids = parent_managed_cameras_by_parent.get(twin_uuid, [])
         if child_camera_uuids:
             logger.info(
-                "Passing %d child camera twin UUID(s) to parent twin '%s': %s",
+                "Passing %d parent-managed child camera twin UUID(s) to parent twin '%s': %s",
                 len(child_camera_uuids),
                 twin.name,
                 ",".join(child_camera_uuids),
@@ -5472,6 +5558,9 @@ from .driver_selection import (  # noqa: E402
 from .driver_selection import _get_driver_services as _get_driver_services  # noqa: E402
 from .driver_selection import (  # noqa: E402
     _service_lifecycle_overrides as _driver_spec_lifecycle_kwargs,
+)
+from .driver_selection import (  # noqa: E402
+    driver_image_manages_camera_children as driver_image_manages_camera_children,
 )
 from .driver_selection import (  # noqa: E402
     get_image_declared_services as get_image_declared_services,

@@ -305,11 +305,19 @@ def test_mask_mount_args_hide_secrets(tmp_path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _launch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: Any) -> list[str]:
+def _launch_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    credential: Any,
+    *,
+    child_camera_twin_uuids: list[str] | None = None,
+    credential_calls: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """Run ``_run_docker_image`` with docker stubbed; return the docker argv."""
     from cyberwave_edge_core import driver_launcher, startup
 
     captured: dict[str, list[str]] = {}
+    calls = credential_calls if credential_calls is not None else []
 
     monkeypatch.setattr(startup, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(driver_launcher.shutil, "which", lambda _name: "/usr/bin/docker")
@@ -333,7 +341,11 @@ def _launch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: Any
         return True
 
     monkeypatch.setattr("cyberwave_edge_core.docker_launch.launch_detached_container", _launch)
-    monkeypatch.setattr(driver_launcher, "_resolve_driver_credential", lambda **_kwargs: credential)
+    monkeypatch.setattr(
+        driver_launcher,
+        "_resolve_driver_credential",
+        lambda **kwargs: calls.append(kwargs) or credential,
+    )
 
     class _Alert:
         def __init__(self, **_kwargs: Any) -> None:
@@ -357,6 +369,7 @@ def _launch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: Any
         [],
         twin_uuid=TWIN,
         token=EDGE_TOKEN,
+        child_camera_twin_uuids=child_camera_twin_uuids,
         skip_pull=True,
     )
     captured["ok"] = [str(ok)]
@@ -371,6 +384,25 @@ def test_launcher_passes_scoped_token_and_masks(monkeypatch, tmp_path: Path) -> 
     assert not any(EDGE_TOKEN in arg for arg in argv)
     assert f"{tmp_path / dc.PUBLIC_CREDENTIALS_NAME}:/app/.cyberwave/credentials.json:ro" in argv
     assert "/app/.cyberwave/driver_tokens:ro,size=64k" in argv
+
+
+@pytest.mark.parametrize("children", [[CHILD], []])
+def test_launcher_scopes_env_and_token_to_the_managed_children(
+    monkeypatch, tmp_path: Path, children: list[str]
+) -> None:
+    """CYB-4171: the parent's env and its token name the same, managed-only children."""
+    calls: list[dict[str, Any]] = []
+    argv = _launch_env(
+        monkeypatch,
+        tmp_path,
+        dc.DriverCredential(DRIVER_TOKEN, scoped=True),
+        child_camera_twin_uuids=children,
+        credential_calls=calls,
+    )
+    assert argv, "launch failed"
+    assert [call["child_camera_twin_uuids"] for call in calls] == [children]
+    child_env = [arg for arg in argv if arg.startswith("CYBERWAVE_CHILD_TWIN_UUIDS=")]
+    assert child_env == ([f"CYBERWAVE_CHILD_TWIN_UUIDS={CHILD}"] if children else [])
 
 
 def test_launcher_legacy_keeps_edge_token(monkeypatch, tmp_path: Path) -> None:
