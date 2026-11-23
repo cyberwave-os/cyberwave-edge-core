@@ -179,6 +179,27 @@ def test_saves_inside_the_debounce_become_one_restart(edge: Any) -> None:
         ("relocalization_retry_request", {"request_id": "r1"}),
         ("fiducial_relocalization", {"state": "failed"}),
         ("mapping_fiducials", {"map_uuid": "map-1", "tags": [3]}),
+        # Written by the backend with every sensor reading (CYB-5121).
+        ("readings", {"value": {"value": 21.5, "at": 1.0, "out_of_range": False}}),
+        ("sensor_status", {"out_of_range": [], "checked_at": "2026-11-10T11:33:11Z"}),
+        ("simulation_telemetry", {"readings": {"value": {"value": 3.0}}}),
+        # The newest time the live readings are from, rewritten with each (CYB-5140).
+        ("readings_at", "2026-11-22T10:00:00Z"),
+        # The origin tag recorded readings carry, rewritten every tick.
+        (
+            "replay",
+            {
+                "run_id": "r1",
+                "feed_uuid": "f",
+                "data_time": "2026-11-10T10:00:00Z",
+                "speed": 1.0,
+            },
+        ),
+        # Written on every sensor switch (CYB-5141).
+        ("sensors_off", {"live": ["value"], "simulation": []}),
+        # Edited in the Data sources section; no driver reads them.
+        ("data_sources", {"value": {"dataset_uuid": "d", "channel_id": "c"}}),
+        ("operating_ranges", {"value": {"min": 10, "max": 35}}),
     ],
 )
 def test_runtime_keys_never_restart(edge: Any, key: str, value: Any) -> None:

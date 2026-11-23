@@ -7138,6 +7138,25 @@ _RUNTIME_METADATA_KEYS = frozenset(
         # Staged-update progress the backend patches into each pin's deployment
         # while an image downloads, every few seconds. Not driver configuration.
         "driver_pins",
+        # Sensor readings and their out-of-range verdict, live and simulated: the
+        # backend rewrites them with every reading a driver sends (CYB-5121).
+        "readings",
+        "sensor_status",
+        "simulation_telemetry",
+        # The newest time the twin's live readings are from (CYB-5140), which the
+        # backend rewrites with every reading; its simulation counterpart sits in
+        # `simulation_telemetry`.
+        "readings_at",
+        # The origin tag of recorded readings (run, feed, data time). A backend
+        # that stores it on the twin rewrites it on every tick; no driver reads it.
+        "replay",
+        # The sensors switched off per mode (CYB-5141), written on every switch.
+        # No driver reads it; the backend leaves those sensors' values out.
+        "sensors_off",
+        # The sensors' dataset bindings and range overrides, edited in the Data
+        # sources section. No driver reads them; the backend judges the ranges.
+        "data_sources",
+        "operating_ranges",
     }
 )
 _METADATA_RESTART_DEBOUNCE_SECONDS = 10.0
