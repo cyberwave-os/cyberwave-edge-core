@@ -15,15 +15,22 @@ Covers:
 from __future__ import annotations
 
 import errno
+import json
+import logging
 import socket
+import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import MagicMock
 
 import pytest
-from cyberwave.exceptions import CyberwaveAPIError, CyberwaveConnectionError
+from cyberwave.exceptions import (
+    CyberwaveAPIError,
+    CyberwaveConnectionError,
+    ForbiddenException,
+)
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 import cyberwave_edge_core.docker_helpers as dh
@@ -33,6 +40,10 @@ from cyberwave_edge_core import driver_logs
 
 def _never(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("must not be called")
+
+
+# TestRuntimeLoopGuards stubs the deferred startup; one of its tests needs the real one.
+_REAL_RETRY_DEGRADED_STARTUP = startup.retry_degraded_startup
 
 
 def _api_error(status: int) -> CyberwaveAPIError:
@@ -48,6 +59,38 @@ def _wrapped_transport_error() -> CyberwaveAPIError:
             raise CyberwaveAPIError("request failed") from exc
     except CyberwaveAPIError as exc:
         return exc
+
+
+FORBIDDEN_DETAIL = "User does not have write access to the workspace"
+
+
+def _forbidden_error(
+    detail: str = FORBIDDEN_DETAIL, *, body: Optional[str] = None
+) -> CyberwaveAPIError:
+    """A 403 as ``EdgeManager.create`` raises it (``ForbiddenException`` context)."""
+    try:
+        try:
+            raise ForbiddenException(
+                status=403,
+                reason="Forbidden",
+                body=json.dumps({"detail": detail}) if body is None else body,
+            )
+        except ForbiddenException as inner:
+            raise CyberwaveAPIError(f"Failed to create edge: {inner}", status_code=403)
+    except CyberwaveAPIError as exc:
+        return exc
+
+
+def _rejecting_edge_client(exc: BaseException) -> Any:
+    """A ``Cyberwave`` factory whose ``edges.create`` raises *exc*."""
+
+    def make_client(**_kwargs: Any) -> Any:
+        def create(**_kw: Any) -> Any:
+            raise exc
+
+        return SimpleNamespace(edges=SimpleNamespace(create=create))
+
+    return make_client
 
 
 # ===========================================================================
@@ -284,12 +327,33 @@ class TestDegradedStartup:
 
         def make_rejecting(**_kwargs: Any) -> Any:
             def create(**_kw: Any) -> Any:
-                raise _api_error(403)
+                raise _api_error(401)
 
             return SimpleNamespace(edges=SimpleNamespace(create=create))
 
         monkeypatch.setattr(startup, "Cyberwave", make_rejecting)
         assert startup.register_edge_outcome("tok") == startup.EDGE_REGISTRATION_FAILED
+
+    @pytest.mark.parametrize(
+        ("exc", "outcome"),
+        [
+            (_forbidden_error(), "EDGE_REGISTRATION_FORBIDDEN"),
+            # A 403 without the backend's detail (proxy or WAF) is not permanent.
+            (_api_error(403), "EDGE_REGISTRATION_FAILED"),
+            (_forbidden_error(body="<html>403 Forbidden</html>"), "EDGE_REGISTRATION_FAILED"),
+            (_api_error(401), "EDGE_REGISTRATION_FAILED"),
+            (_api_error(404), "EDGE_REGISTRATION_FAILED"),
+            (_api_error(409), "EDGE_REGISTRATION_FAILED"),
+            (_api_error(500), "CLOUD_UNREACHABLE"),
+            (_api_error(503), "CLOUD_UNREACHABLE"),
+            (_wrapped_transport_error(), "CLOUD_UNREACHABLE"),
+        ],
+    )
+    def test_registration_classifies_the_backend_answer(self, monkeypatch, exc, outcome):
+        monkeypatch.setattr(startup, "get_or_create_fingerprint", lambda: "fp")
+        monkeypatch.setattr(startup, "Cyberwave", _rejecting_edge_client(exc))
+
+        assert startup.register_edge_outcome("tok") == getattr(startup, outcome)
 
 
 class TestDriversStoppedAtShutdown:
@@ -509,6 +573,30 @@ class TestRetryDegradedStartup:
 
         assert startup.retry_degraded_startup() is False
         assert startup.degraded_startup_pending()
+
+    def test_a_forbidden_registration_later_keeps_the_drivers_running(
+        self, monkeypatch, pending, caplog
+    ):
+        """A 403 on the deferred registration is logged, like a rejected token: stopping
+        would take down the drivers the degraded boot kept running."""
+        monkeypatch.setattr(startup, "check_token", lambda token: startup.TOKEN_VALID)
+        monkeypatch.setattr(startup, "Cyberwave", _rejecting_edge_client(_forbidden_error()))
+        monkeypatch.setattr(startup, "fetch_and_run_twin_drivers", _never)
+        monkeypatch.setattr(startup, "shutdown_event", threading.Event())
+        watchdog = MagicMock()
+
+        with caplog.at_level(logging.ERROR, logger=startup.logger.name):
+            assert startup.retry_degraded_startup(watchdog=watchdog) is False
+
+        logged = "\n".join(
+            record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR
+        )
+        assert FORBIDDEN_DETAIL in logged
+        assert "'developer' role or higher" in logged
+        assert not startup.shutdown_event.is_set()
+        assert startup.requested_exit_code() is None
+        assert startup.degraded_startup_pending()
+        watchdog.begin_shutdown.assert_not_called()
 
     def test_nothing_to_do_without_a_degraded_boot(self, monkeypatch):
         monkeypatch.setattr(startup, "check_token", _never)
@@ -1197,6 +1285,40 @@ class TestRuntimeLoopGuards:
         assert self.calls.count("twin_sync") == 3
         for step in ("edge_commands", "twin_commands", "token_renewal"):
             assert self.calls.count(step) == 3
+
+    def test_a_forbidden_deferred_registration_keeps_the_loop_retrying(self, monkeypatch):
+        """A 403 on the deferred registration does not end the loop: the retry goes on."""
+        monkeypatch.setattr(startup, "retry_degraded_startup", _REAL_RETRY_DEGRADED_STARTUP)
+        monkeypatch.setattr(startup, "_DEGRADED_STARTUP_PENDING", True)
+        monkeypatch.setattr(startup, "_DEGRADED_RETRY_INTERVAL_SECONDS", 0.0)
+        monkeypatch.setattr(startup, "load_token", lambda: "tok")
+        monkeypatch.setattr(startup, "get_or_create_fingerprint", lambda: "fp")
+
+        def check_token(token: str) -> str:
+            self.calls.append("token_check")
+            return startup.TOKEN_VALID
+
+        monkeypatch.setattr(startup, "check_token", check_token)
+        monkeypatch.setattr(startup, "Cyberwave", _rejecting_edge_client(_forbidden_error()))
+        monkeypatch.setattr(startup.console, "print", lambda *_args, **_kwargs: None)
+        shutdowns: list[Any] = []
+        monkeypatch.setattr(startup, "_graceful_shutdown", shutdowns.append)
+        waits = [0]
+        event = startup.shutdown_event
+
+        def wait(timeout: float | None = None) -> bool:
+            waits[0] += 1
+            if waits[0] >= 3:
+                event.set()
+            return event.is_set()
+
+        monkeypatch.setattr(event, "wait", wait)
+
+        startup.run_runtime_loop(watchdog=MagicMock())
+
+        assert waits[0] == 3
+        assert self.calls.count("token_check") == 3
+        assert startup.requested_exit_code() is None
 
 
 # ===========================================================================

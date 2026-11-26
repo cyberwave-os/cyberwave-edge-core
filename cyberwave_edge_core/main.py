@@ -20,6 +20,7 @@ from .startup import (
     get_runtime_env_var,
     load_environment_uuid,
     load_token,
+    requested_exit_code,
     run_runtime_loop,
     run_startup_checks,
     shutdown_event,
@@ -164,7 +165,8 @@ def cli(ctx: click.Context) -> None:
             return
         if not startup_ok:
             watchdog.stop()
-            sys.exit(1)
+            # 78 after a refused registration: the unit does not restart it.
+            sys.exit(requested_exit_code() or 1)
 
         if shutdown_event.is_set():
             from .startup import _graceful_shutdown

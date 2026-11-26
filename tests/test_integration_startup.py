@@ -13,11 +13,13 @@ registration, environment linking, twin driver launching) all compose correctly.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from click.testing import CliRunner
+from cyberwave.exceptions import CyberwaveAPIError, ForbiddenException
 
 import cyberwave_edge_core.startup as startup
 from cyberwave_edge_core.main import cli
@@ -45,6 +47,19 @@ def _write_config(
     (tmp_path / "credentials.json").write_text(json.dumps({"token": token}))
     if env_uuid is not None:
         (tmp_path / "environment.json").write_text(json.dumps({"uuid": env_uuid}))
+
+
+def _forbidden_registration_error(detail: str) -> CyberwaveAPIError:
+    """A 403 as ``EdgeManager.create`` raises it (``ForbiddenException`` context)."""
+    try:
+        try:
+            raise ForbiddenException(
+                status=403, reason="Forbidden", body=json.dumps({"detail": detail})
+            )
+        except ForbiddenException as inner:
+            raise CyberwaveAPIError(f"Failed to create edge: {inner}", status_code=403)
+    except CyberwaveAPIError as exc:
+        return exc
 
 
 def _make_mqtt_stub(*, connected: bool = True) -> SimpleNamespace:
@@ -286,6 +301,43 @@ class TestRunStartupChecksFailurePaths:
         result = startup.run_startup_checks()
 
         assert result is False
+
+    def test_forbidden_edge_registration_explains_and_stops(self, tmp_path, monkeypatch, caplog):
+        """A 403 at registration explains why, starts nothing more and requests 78."""
+        _write_config(tmp_path)
+        monkeypatch.setattr(startup, "CONFIG_DIR", tmp_path)
+        monkeypatch.setattr(startup, "CREDENTIALS_FILE", tmp_path / "credentials.json")
+        monkeypatch.setattr(startup, "ENVIRONMENT_FILE", tmp_path / "environment.json")
+        monkeypatch.setattr(startup, "FINGERPRINT_FILE", tmp_path / "fingerprint.json")
+        monkeypatch.setattr(startup, "get_or_create_fingerprint", lambda: _FINGERPRINT)
+        detail = "User does not have write access to the workspace"
+        client = FakeCyberwave()
+        client.edges.create.side_effect = _forbidden_registration_error(detail)
+        monkeypatch.setattr(startup, "Cyberwave", lambda *_args, **_kwargs: client)
+        keepalive = MagicMock()
+        monkeypatch.setattr(startup, "_start_host_facts_keepalive", keepalive)
+        printed: list[str] = []
+        monkeypatch.setattr(
+            startup.console,
+            "print",
+            lambda msg="", **kwargs: printed.append(str(msg)),
+        )
+
+        with caplog.at_level(logging.ERROR, logger=startup.logger.name):
+            result = startup.run_startup_checks()
+
+        output = "\n".join(printed)
+        assert detail in output
+        assert "'developer' role or higher" in output
+        assert "sudo systemctl restart cyberwave-edge-core" in output
+        assert "'cyberwave edge restart' on macOS" in output
+        assert "launchd on macOS relaunches it" in output
+        assert "cyberwave pair" in output
+        assert "'developer' role or higher" in caplog.text
+        keepalive.assert_not_called()
+        client.twins.list.assert_not_called()
+        assert result is False
+        assert startup.requested_exit_code() == startup.EXIT_REGISTRATION_FORBIDDEN == 78
 
     def test_returns_true_when_mqtt_fails_but_rest_passes(self, tmp_path, monkeypatch):
         """MQTT failure is non-fatal — run_startup_checks() must still return True

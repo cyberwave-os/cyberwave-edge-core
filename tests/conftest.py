@@ -52,3 +52,6 @@ def _closed_cloud_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(startup, "_shared_mqtt_was_connected", None)
     monkeypatch.setattr(startup, "_FLAP_STOPPED", {})
     monkeypatch.setattr(startup, "_TWIN_EXISTENCE_CHECKS", {})
+    # Set by a refused (403) registration; main() would exit 78 in later tests.
+    monkeypatch.setattr(startup, "_requested_exit_code", None)
+    monkeypatch.setattr(startup, "_edge_registration_refusal", "")

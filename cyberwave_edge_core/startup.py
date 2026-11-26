@@ -1376,6 +1376,11 @@ TOKEN_REJECTED = "rejected"
 CLOUD_UNREACHABLE = "unreachable"
 EDGE_REGISTERED = "registered"
 EDGE_REGISTRATION_FAILED = "failed"
+# The backend's 403 on POST /edges: a restart cannot fix it (CYB-5279).
+EDGE_REGISTRATION_FORBIDDEN = "forbidden"
+
+# EX_CONFIG; the unit sets RestartPreventExitStatus=78.
+EXIT_REGISTRATION_FORBIDDEN = 78
 
 
 def _http_status_of(exc: BaseException) -> Optional[int]:
@@ -1396,6 +1401,24 @@ def _first_http_status(exc: BaseException) -> Optional[int]:
         status = _http_status_of(current)
         if status is not None:
             return status
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _backend_error_detail(exc: BaseException) -> Optional[str]:
+    """The backend ``detail`` from the SDK error chain (JSON body), else None."""
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        body = getattr(current, "body", None)
+        if isinstance(body, (str, bytes)):
+            try:
+                detail = json.loads(body).get("detail")
+            except (ValueError, AttributeError):
+                detail = None
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()
         current = current.__cause__ or current.__context__
     return None
 
@@ -5578,8 +5601,10 @@ def register_edge(token: str) -> bool:
 
 
 def register_edge_outcome(token: str) -> str:
-    """Register this edge; :data:`EDGE_REGISTERED`, :data:`CLOUD_UNREACHABLE` or
+    """Register this edge; :data:`EDGE_REGISTERED`, :data:`CLOUD_UNREACHABLE`,
+    :data:`EDGE_REGISTRATION_FORBIDDEN` (the backend's own 403) or
     :data:`EDGE_REGISTRATION_FAILED`."""
+    global _edge_registration_refusal
     fingerprint = get_or_create_fingerprint()
     if not fingerprint:
         logger.warning("Could not load or create edge fingerprint")
@@ -5606,7 +5631,40 @@ def register_edge_outcome(token: str) -> str:
         logger.warning("Edge registration failed: %s: %s", type(exc).__name__, exc)
         if note_cloud_failure(exc):
             return CLOUD_UNREACHABLE
+        # A 403 from a proxy or WAF in front of the API has no JSON detail and
+        # may pass; only the backend's refusal is permanent.
+        detail = _backend_error_detail(exc) if _first_http_status(exc) == 403 else None
+        if detail:
+            _edge_registration_refusal = detail
+            return EDGE_REGISTRATION_FORBIDDEN
         return EDGE_REGISTRATION_FAILED
+
+
+# Set by a 403 at registration: the backend's reason, and main()'s exit code.
+_edge_registration_refusal = ""
+_requested_exit_code: Optional[int] = None
+
+
+def requested_exit_code() -> Optional[int]:
+    return _requested_exit_code
+
+
+def _report_edge_registration_forbidden() -> None:
+    """Print and log why a 403 at registration stops edge-core, and what fixes it."""
+    lines = (
+        f'The backend refused to register this edge: "'
+        f'{_edge_registration_refusal or "HTTP 403 Forbidden"}".',
+        "Pairing or registering a device needs the 'developer' role or higher in the workspace.",
+        "Ask a workspace admin for that role, then run "
+        "'sudo systemctl restart cyberwave-edge-core' on Linux, "
+        "'cyberwave edge restart' on macOS, or 'cyberwave pair' again.",
+        f"Edge Core is exiting with code {EXIT_REGISTRATION_FORBIDDEN}: systemd does not "
+        "restart it, while launchd on macOS relaunches it until the role is granted.",
+    )
+    logger.error(" ".join(lines))
+    for line in lines:
+        # The backend's text is not Rich markup.
+        console.print(f"  {line}", style="red", markup=False, highlight=False)
 
 
 # Period for the REST keepalive that bumps ``Edge.last_seen_at``. The
@@ -7689,8 +7747,9 @@ def retry_degraded_startup(
     ``stopped_drivers.json`` included: they run the settings recorded at the
     last shutdown, and the backend's may have changed since (a new service, new
     driver params). Worker sync and start are left to their periodic reconcilers.
-    A token the backend now rejects is only logged: exiting would stop the
-    drivers this degraded boot kept running.
+    A token the backend now rejects, or a 403 at registration, is only logged:
+    exiting would stop the drivers this degraded boot kept running. The retry
+    goes on, and the next boot exits 78 if the role is still missing.
     """
     global _DEGRADED_STARTUP_PENDING, _last_degraded_retry_at
     if not _DEGRADED_STARTUP_PENDING or cloud_reconciliation_paused():
@@ -7714,7 +7773,16 @@ def retry_degraded_startup(
         )
     if token_state != TOKEN_VALID:
         return False
-    if register_edge_outcome(token) != EDGE_REGISTERED:
+    edge_state = register_edge_outcome(token)
+    if edge_state == EDGE_REGISTRATION_FORBIDDEN:
+        logger.error(
+            'The backend refused to register this edge after a degraded start: "%s". '
+            "Pairing needs the 'developer' role or higher in the workspace. "
+            "Drivers already running are left as they are, and the registration is retried.",
+            _edge_registration_refusal or "HTTP 403 Forbidden",
+        )
+        return False
+    if edge_state != EDGE_REGISTERED:
         return False
 
     environment_uuid = load_environment_uuid()
@@ -7796,7 +7864,10 @@ def run_startup_checks(
     rides the REST host-facts keepalive, which outlives that publisher.
     Both default to ``None`` so callers that just want the legacy startup
     behaviour (e.g. tests, one-shot CLI flows) are unaffected.
+
+    A 403 at registration also returns ``False`` and requests exit code 78.
     """
+    global _requested_exit_code
     _fix_config_dir_ownership()
     _ensure_config_subdirs()
 
@@ -7872,6 +7943,13 @@ def run_startup_checks(
             f"  [yellow]⚠[/yellow] Edge registration [dim](backend unreachable, "
             f"{time.perf_counter() - _t0:.3f}s)[/dim]"
         )
+    elif edge_state == EDGE_REGISTRATION_FORBIDDEN:
+        console.print(
+            f"  [red]✗[/red] Edge registration [dim]({time.perf_counter() - _t0:.3f}s)[/dim]"
+        )
+        _report_edge_registration_forbidden()
+        _requested_exit_code = EXIT_REGISTRATION_FORBIDDEN
+        return False
     else:
         console.print(
             f"  [red]✗[/red] Edge registration [dim]({time.perf_counter() - _t0:.3f}s)[/dim]"

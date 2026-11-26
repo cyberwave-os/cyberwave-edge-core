@@ -84,6 +84,7 @@ UNIT_TEMPLATE = textwrap.dedent("""\
     ExecStart={binary_path}
     Restart=always
     RestartSec=5
+    RestartPreventExitStatus=78
     WatchdogSec=60
     TimeoutStartSec=900
     TimeoutStopSec=90

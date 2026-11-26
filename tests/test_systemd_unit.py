@@ -35,6 +35,7 @@ ExecStartPre=-/bin/sh -c 'if [ -x /usr/lib/cyberwave-edge-core/update-guard ]; t
 ExecStart=/usr/bin/cyberwave-edge-core
 Restart=always
 RestartSec=5
+RestartPreventExitStatus=78
 WatchdogSec=60
 TimeoutStartSec=900
 TimeoutStopSec=90
@@ -55,7 +56,7 @@ LEGACY_CLI_UNIT = EXPECTED_UNIT.replace(
     "ExecStartPre=" + systemd_unit.UPDATE_GUARD_EXEC_START_PRE + "\n", ""
 ).replace("JobTimeoutSec=35min\n", "").replace(
     "TimeoutStopSec=90\nKillMode=control-group\nSendSIGKILL=yes\n", ""
-)
+).replace("RestartPreventExitStatus=78\n", "")
 
 
 class RecordingRunner:
@@ -96,6 +97,16 @@ def test_rendered_unit_snapshot() -> None:
         binary_path="/usr/bin/cyberwave-edge-core", config_dir="/home/pi/.cyberwave"
     )
     assert rendered == EXPECTED_UNIT
+
+
+def test_a_refused_registration_is_not_restarted() -> None:
+    """Exit 78 (a 403 at registration) must not be restarted (CYB-5279)."""
+    from cyberwave_edge_core import startup
+
+    rendered = render_unit(
+        binary_path="/usr/bin/cyberwave-edge-core", config_dir="/home/pi/.cyberwave"
+    )
+    assert f"\nRestartPreventExitStatus={startup.EXIT_REGISTRATION_FORBIDDEN}\n" in rendered
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
