@@ -119,3 +119,35 @@ class TestLauncherRuntimeSelection:
         self.default_runtime = True
         create = self._create_args()
         assert create[create.index("--gpus") + 1] == "all"
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_required_compose_runtime_reaches_docker_create(self, monkeypatch, nested) -> None:
+        from cyberwave_edge_core import docker_helpers
+        from cyberwave_edge_core.driver_selection import _specs_from_compose
+
+        monkeypatch.setattr(docker_helpers, "docker_has_nvidia_runtime", lambda: False)
+        service = {"image": IMAGE, "x-cyberwave": {"prefer_gpu": True}}
+        (service["x-cyberwave"] if nested else service)["runtime"] = "nvidia"
+        specs, _, _ = _specs_from_compose({"services": {"camera-bridge": service}}, {})
+        spec = specs[0]
+        assert self.startup._run_docker_image(
+            IMAGE,
+            spec.params,
+            twin_uuid=TWIN_UUID,
+            token="test-token",
+            skip_pull=True,
+            service_name=spec.name,
+            prefer_gpu=spec.prefer_gpu,
+        )
+        create = next(c for c in self.captured if c[:2] == ["docker", "create"])
+        assert create.count("--runtime") == 1
+        assert create[create.index("--runtime") + 1] == "nvidia"
+        assert "--gpus" not in create
+
+
+def test_unknown_compose_runtime_is_rejected() -> None:
+    from cyberwave_edge_core.driver_selection import _specs_from_compose
+
+    service = {"image": IMAGE, "runtime": "typo"}
+    with pytest.raises(ValueError, match="camera-bridge.*unsupported Compose runtime"):
+        _specs_from_compose({"services": {"camera-bridge": service}}, {})

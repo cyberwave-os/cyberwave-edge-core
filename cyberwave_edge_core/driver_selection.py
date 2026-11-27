@@ -629,6 +629,7 @@ _TRANSLATED_SERVICE_KEYS = frozenset(
         "environment",
         "networks",
         "network_mode",
+        "runtime",
         "volumes",
         "healthcheck",
         "depends_on",
@@ -1406,6 +1407,11 @@ def _compose_service_params(
     params: list[str] = []
     extra_networks: list[str] = []
 
+    if "runtime" in service:
+        if service["runtime"] != "nvidia":
+            raise ValueError(f"unsupported Compose runtime {service['runtime']!r}")
+        params += ["--runtime", "nvidia"]
+
     network_mode = service.get("network_mode")
     if isinstance(network_mode, str) and network_mode:
         params += ["--network", _substitute(network_mode, subs)]
@@ -1687,6 +1693,13 @@ def _specs_from_compose(
         if not isinstance(extension, dict):
             extension = {}
 
+        # Older hosts accept the extension and retain their prefer_gpu behavior.
+        # Normalise it here so both declarations use the same runtime validation.
+        if "runtime" in extension:
+            if "runtime" in service and service["runtime"] != extension["runtime"]:
+                raise ValueError(f"compose service {name!r} declares conflicting runtimes")
+            service = {**service, "runtime": extension["runtime"]}
+
         try:
             params, extra_networks = _compose_service_params(service, networks, volumes, subs)
         except ValueError as exc:
@@ -1717,7 +1730,7 @@ def _specs_from_compose(
                 env=_service_env(service, subs, ros_domain),
                 params=params,
                 declared_image=image,
-                prefer_gpu=bool(extension.get("prefer_gpu", False)),
+                prefer_gpu="runtime" not in service and bool(extension.get("prefer_gpu", False)),
                 gpu_spec=str(extension.get("gpu", "all")),
                 extra_networks=extra_networks,
                 depends_on=_compose_dependency_conditions(service),
