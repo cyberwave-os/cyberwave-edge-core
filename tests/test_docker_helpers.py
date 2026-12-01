@@ -30,12 +30,11 @@ import json
 import os
 import subprocess
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 import cyberwave_edge_core.docker_helpers as dh
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -279,6 +278,109 @@ class TestDockerInspect:
         monkeypatch.setattr(dh.shutil, "which", lambda name: "/usr/bin/docker")
         monkeypatch.setattr(dh.subprocess, "run", lambda *a, **kw: _make_completed('{"Id": "abc"}'))
         assert dh.docker_inspect("c") is None
+
+
+class TestDockerInspectContainers:
+    def test_empty_input_needs_no_docker(self, monkeypatch):
+        run = MagicMock()
+        monkeypatch.setattr(dh.subprocess, "run", run)
+        assert dh.docker_inspect_containers([]) == {}
+        run.assert_not_called()
+
+    def test_unavailable_docker_is_not_an_empty_snapshot(self, monkeypatch):
+        monkeypatch.setattr(dh, "docker_available", lambda: False)
+        assert dh.docker_inspect_containers(["block"]) is None
+
+    def test_partial_failure_keeps_only_requested_container_snapshots(self, monkeypatch):
+        present = {
+            "Name": "/present",
+            "State": {"Status": "exited", "ExitCode": 137, "Health": {"Status": "unhealthy"}},
+        }
+        payload = [present, {"Name": "/unrequested"}, {"Id": "not-a-container"}, None]
+        run = MagicMock(return_value=_make_completed(json.dumps(payload), returncode=1))
+        monkeypatch.setattr(dh, "docker_available", lambda: True)
+        monkeypatch.setattr(dh.subprocess, "run", run)
+        assert dh.docker_inspect_containers(["vanished", "present", "present"]) == {
+            "present": present
+        }
+        run.assert_called_once_with(
+            ["docker", "inspect", "present", "vanished"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    @pytest.mark.parametrize("output", ["invalid JSON", "{}", "null", "3"])
+    def test_invalid_output_is_not_an_empty_snapshot(self, monkeypatch, output):
+        monkeypatch.setattr(dh, "docker_available", lambda: True)
+        monkeypatch.setattr(dh.subprocess, "run", lambda *a, **k: _make_completed(output))
+        assert dh.docker_inspect_containers(["block"]) is None
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            subprocess.TimeoutExpired("docker", 10),
+            subprocess.CalledProcessError(1, "docker"),
+            OSError(),
+        ],
+    )
+    def test_subprocess_failure_does_not_fall_back_per_container(self, monkeypatch, error):
+        run = MagicMock(side_effect=error)
+        monkeypatch.setattr(dh, "docker_available", lambda: True)
+        monkeypatch.setattr(dh.subprocess, "run", run)
+        assert dh.docker_inspect_containers(["one", "two"]) is None
+        run.assert_called_once()
+
+    @pytest.mark.parametrize("returncode,expected", [(0, {}), (1, None)])
+    def test_empty_output_preserves_failed_inspection(self, monkeypatch, returncode, expected):
+        monkeypatch.setattr(dh, "docker_available", lambda: True)
+        monkeypatch.setattr(dh.subprocess, "run", lambda *a, **k: _make_completed("[]", returncode))
+        assert dh.docker_inspect_containers(["block"]) == expected
+
+
+class TestDockerContainerExists:
+    @pytest.mark.parametrize(
+        "output, expected",
+        [
+            ("", False),
+            ("my.container\n", True),
+            ("  my.container \n", True),
+            ("my.container-extra\n", False),
+        ],
+    )
+    def test_exact_name_in_any_state(self, monkeypatch, output, expected):
+        monkeypatch.setattr(dh, "docker_available", lambda: True)
+        run = MagicMock(return_value=_make_completed(stdout=output))
+        monkeypatch.setattr(dh.subprocess, "run", run)
+        assert dh.docker_container_exists("my.container") is expected
+        run.assert_called_once_with(
+            ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter", r"name=^/my\.container$"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            subprocess.CalledProcessError(1, "docker ps"),
+            subprocess.TimeoutExpired("docker ps", 10),
+            OSError("docker unavailable"),
+        ],
+    )
+    def test_error_is_unknown_instead_of_absent(self, monkeypatch, error):
+        monkeypatch.setattr(dh, "docker_available", lambda: True)
+        monkeypatch.setattr(dh.subprocess, "run", MagicMock(side_effect=error))
+        assert dh.docker_container_exists("legacy-unlabelled") is None
+
+    def test_missing_docker_is_unknown(self, monkeypatch):
+        monkeypatch.setattr(dh, "docker_available", lambda: False)
+        run = MagicMock()
+        monkeypatch.setattr(dh.subprocess, "run", run)
+        assert dh.docker_container_exists("legacy-unlabelled") is None
+        run.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -859,9 +961,12 @@ class TestDockerPruneNavigationBundleVolumes:
 
         monkeypatch.setattr(dh.subprocess, "run", run)
 
-        assert dh.docker_prune_navigation_bundle_volumes(
-            protected_volumes={"bundle-cached"}, min_age_seconds=300
-        ) is True
+        assert (
+            dh.docker_prune_navigation_bundle_volumes(
+                protected_volumes={"bundle-cached"}, min_age_seconds=300
+            )
+            is True
+        )
         assert not any(command[1:3] == ["volume", "rm"] for command in captured)
 
     def test_returns_false_when_listing_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:

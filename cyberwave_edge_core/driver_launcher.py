@@ -95,9 +95,7 @@ def _resolve_driver_credential(
     )
     if mode == driver_credentials.MODE_LEGACY:
         return driver_credentials.DriverCredential(api_key=token, scoped=False)
-    base_url = (
-        s.get_runtime_env_var("CYBERWAVE_BASE_URL", s.DEFAULT_API_URL) or s.DEFAULT_API_URL
-    )
+    base_url = s.get_runtime_env_var("CYBERWAVE_BASE_URL", s.DEFAULT_API_URL) or s.DEFAULT_API_URL
     try:
         fingerprint = s.get_or_create_fingerprint()
     except Exception:  # noqa: BLE001 -- the rotation key is best effort
@@ -111,6 +109,95 @@ def _resolve_driver_credential(
         edge_fingerprint=fingerprint,
         mode=mode,
     )
+
+
+def control_plane_base_url() -> str:
+    """The control-plane URL a container on this edge must use (same as Edge Core's)."""
+    s = _startup()
+    base_url = s.get_runtime_env_var("CYBERWAVE_BASE_URL", s.DEFAULT_API_URL) or s.DEFAULT_API_URL
+    return s._rewrite_macos_container_base_url(base_url)
+
+
+def runtime_environment() -> str:
+    """Resolve the deployment environment for block and driver containers."""
+    s = _startup()
+    return (
+        s.get_runtime_env_var("CYBERWAVE_ENVIRONMENT", s.DEFAULT_ENVIRONMENT)
+        or s.DEFAULT_ENVIRONMENT
+    ).lower()
+
+
+def control_plane_env(runtime_environment: str) -> dict[str, str]:
+    """MQTT, log level, environment and forwarded ``CYBERWAVE_*`` env for a container.
+
+    Shared by driver and block containers. Callers merge it with ``setdefault`` so
+    values they set first (twin uuid, API key) win.
+    """
+    s = _startup()
+    container_env: dict[str, str] = {}
+    mqtt_host = s.get_runtime_env_var("CYBERWAVE_MQTT_HOST")
+    if mqtt_host:
+        container_env["CYBERWAVE_MQTT_HOST"] = s._rewrite_macos_container_hostname(mqtt_host)
+    mqtt_port = s.get_runtime_env_var("CYBERWAVE_MQTT_PORT")
+    if mqtt_port:
+        container_env["CYBERWAVE_MQTT_PORT"] = mqtt_port.strip()
+    else:
+        mqtt_kwargs = s._resolve_mqtt_kwargs()
+        inferred_port = mqtt_kwargs.get("mqtt_port")
+        if inferred_port is not None:
+            container_env.setdefault("CYBERWAVE_MQTT_PORT", str(inferred_port))
+        if not container_env.get("CYBERWAVE_MQTT_HOST"):
+            inferred_host = mqtt_kwargs.get("mqtt_host")
+            if inferred_host:
+                container_env["CYBERWAVE_MQTT_HOST"] = s._rewrite_macos_container_hostname(
+                    str(inferred_host)
+                )
+    edge_log_level = s.get_runtime_env_var("CYBERWAVE_EDGE_LOG_LEVEL")
+    if edge_log_level:
+        container_env.setdefault("CYBERWAVE_EDGE_LOG_LEVEL", edge_log_level.strip())
+    if runtime_environment != "production":
+        container_env["CYBERWAVE_ENVIRONMENT"] = runtime_environment
+
+    # Forward additional CYBERWAVE_* env vars persisted by the CLI (the values
+    # an operator passes to ``cyberwave edge install``). These operator-supplied
+    # values MUST be able to OVERRIDE an asset's baked ``driver_docker_params``
+    # — e.g. a driver whose params hardcode the prod broker
+    # (CYBERWAVE_BASE_URL / CYBERWAVE_MQTT_HOST / CYBERWAVE_MQTT_PORT) must still
+    # honor a local CYBERWAVE_MQTT_PORT=1883 the operator configured. Because
+    # container_env is merged OVER the asset params below (edge-injected wins),
+    # we deliberately do NOT skip keys that also appear in the asset params;
+    # skipping them let a stale baked value shadow the operator's config.
+    for key, value in s.load_credentials_envs().items():
+        if key.startswith("CYBERWAVE_"):
+            container_env.setdefault(key, value)
+
+    # Forward CYBERWAVE_* from the edge core process environment so that
+    # host-set vars (e.g. systemd Environment=, /etc/environment, and vars an
+    # operator exports before running the installer) reach the driver container
+    # and likewise override asset-baked params. E.g. CYBERWAVE_GO2_IP_ADDR for
+    # the Go2 driver. setdefault preserves the environment-correct values the
+    # explicit block above already resolved (host/port/base_url/environment).
+    for key, value in os.environ.items():
+        if key.startswith("CYBERWAVE_") and isinstance(value, str) and value.strip():
+            container_env.setdefault(key, value.strip())
+    return container_env
+
+
+def infer_mqtt_tls(
+    env: dict[str, str], explicit_params_env: Optional[dict[str, str]] = None
+) -> None:
+    """Infer TLS on port 8883 unless the container or Docker params set the flag.
+
+    C++ clients need this explicit flag; the Python SDK infers it itself.
+    Keep explicit false and empty values intact, including ``-e`` driver params
+    that have not yet been merged into the final container environment.
+    """
+    if (
+        "CYBERWAVE_MQTT_USE_TLS" not in env
+        and "CYBERWAVE_MQTT_USE_TLS" not in (explicit_params_env or {})
+        and env.get("CYBERWAVE_MQTT_PORT") == "8883"
+    ):
+        env["CYBERWAVE_MQTT_USE_TLS"] = "true"
 
 
 # Entrypoint flag that makes a driver image attach USB/IP devices into the
@@ -313,9 +400,7 @@ def _run_macos_device_bridge_commands(
         try:
             command_parts = shlex.split(rendered_command)
             if not command_parts:
-                logger.error(
-                    "CYBERWAVE_MACOS_DEVICE_BRIDGE_COMMAND rendered to an empty command"
-                )
+                logger.error("CYBERWAVE_MACOS_DEVICE_BRIDGE_COMMAND rendered to an empty command")
                 return False, {}
             result = subprocess.run(
                 command_parts,
@@ -503,9 +588,7 @@ def _run_docker_image(
     s._CONTAINER_RESTART_POLICY[container_name] = restart
     image = s._resolve_driver_image_tag(image)
     params = s._ensure_linux_microphone_docker_params(image, params)
-    runtime_environment = (
-        s.get_runtime_env_var("CYBERWAVE_ENVIRONMENT", s.DEFAULT_ENVIRONMENT) or s.DEFAULT_ENVIRONMENT
-    ).lower()
+    environment = runtime_environment()
 
     if driver_alert_ctx is None:
         driver_alert_ctx = s.DriverStartingAlertContext(
@@ -660,9 +743,7 @@ def _run_docker_image(
                     "Docker pull timed out for image %s; using local image copy",
                     image,
                 )
-                driver_alert_ctx.update_metadata(
-                    {"phase": "pull_timeout_using_local"}, force=True
-                )
+                driver_alert_ctx.update_metadata({"phase": "pull_timeout_using_local"}, force=True)
             else:
                 logger.error("Docker pull timed out for image: %s", image)
                 driver_alert_ctx.mark_failed_and_resolve(
@@ -701,9 +782,7 @@ def _run_docker_image(
             # as a terminal phase and would briefly drop the spinner between
             # pull-finished and container-running.  ``starting_container`` keeps
             # the spinner on through the docker-run + health-probe window.
-            driver_alert_ctx.update_metadata(
-                {"phase": "starting_container"}, force=True
-            )
+            driver_alert_ctx.update_metadata({"phase": "starting_container"}, force=True)
 
     # Least privilege (CYB-4275 G5): the driver gets a token scoped to its own
     # twin(s) rather than the edge's full credential; see driver_credentials.
@@ -768,9 +847,7 @@ def _run_docker_image(
                 _SERIAL_BRIDGE_LABEL,
             )
     usbip_active = (
-        platform.system() == "Darwin"
-        and not serial_bridge_ports
-        and s._is_usbip_server_running()
+        platform.system() == "Darwin" and not serial_bridge_ports and s._is_usbip_server_running()
     )
 
     # Check for an explicit MJPEG camera stream URL early.  When the user has
@@ -872,66 +949,11 @@ def _run_docker_image(
     # ``get_runtime_env_var`` preserves the operator-configured process-env ->
     # credentials precedence for staging, dev and local URLs; production is the
     # only implicit fallback, matching every Edge Core API client.
-    base_url = s.get_runtime_env_var("CYBERWAVE_BASE_URL", s.DEFAULT_API_URL) or s.DEFAULT_API_URL
-    control_plane_url = s._rewrite_macos_container_base_url(base_url)
-    mqtt_host = s.get_runtime_env_var("CYBERWAVE_MQTT_HOST")
-    if mqtt_host:
-        container_env["CYBERWAVE_MQTT_HOST"] = s._rewrite_macos_container_hostname(
-            mqtt_host
-        )
-    mqtt_port = s.get_runtime_env_var("CYBERWAVE_MQTT_PORT")
-    if mqtt_port:
-        container_env["CYBERWAVE_MQTT_PORT"] = mqtt_port.strip()
-    else:
-        mqtt_kwargs = s._resolve_mqtt_kwargs()
-        inferred_port = mqtt_kwargs.get("mqtt_port")
-        if inferred_port is not None:
-            container_env.setdefault("CYBERWAVE_MQTT_PORT", str(inferred_port))
-        if not container_env.get("CYBERWAVE_MQTT_HOST"):
-            inferred_host = mqtt_kwargs.get("mqtt_host")
-            if inferred_host:
-                container_env["CYBERWAVE_MQTT_HOST"] = s._rewrite_macos_container_hostname(
-                    str(inferred_host)
-                )
-    edge_log_level = s.get_runtime_env_var("CYBERWAVE_EDGE_LOG_LEVEL")
-    if edge_log_level:
-        container_env.setdefault("CYBERWAVE_EDGE_LOG_LEVEL", edge_log_level.strip())
-    if runtime_environment != "production":
-        container_env["CYBERWAVE_ENVIRONMENT"] = runtime_environment
+    control_plane_url = control_plane_base_url()
+    for key, value in control_plane_env(environment).items():
+        container_env.setdefault(key, value)
 
-    # Forward additional CYBERWAVE_* env vars persisted by the CLI (the values
-    # an operator passes to ``cyberwave edge install``). These operator-supplied
-    # values MUST be able to OVERRIDE an asset's baked ``driver_docker_params``
-    # — e.g. a driver whose params hardcode the prod broker
-    # (CYBERWAVE_BASE_URL / CYBERWAVE_MQTT_HOST / CYBERWAVE_MQTT_PORT) must still
-    # honor a local CYBERWAVE_MQTT_PORT=1883 the operator configured. Because
-    # container_env is merged OVER the asset params below (edge-injected wins),
-    # we deliberately do NOT skip keys that also appear in the asset params;
-    # skipping them let a stale baked value shadow the operator's config.
-    for key, value in s.load_credentials_envs().items():
-        if key.startswith("CYBERWAVE_"):
-            container_env.setdefault(key, value)
-
-    # Forward CYBERWAVE_* from the edge core process environment so that
-    # host-set vars (e.g. systemd Environment=, /etc/environment, and vars an
-    # operator exports before running the installer) reach the driver container
-    # and likewise override asset-baked params. E.g. CYBERWAVE_GO2_IP_ADDR for
-    # the Go2 driver. setdefault preserves the environment-correct values the
-    # explicit block above already resolved (host/port/base_url/environment).
-    for key, value in os.environ.items():
-        if key.startswith("CYBERWAVE_") and isinstance(value, str) and value.strip():
-            container_env.setdefault(key, value.strip())
-
-    # Auto-infer MQTT TLS when port 8883 is configured but USE_TLS is absent.
-    # Port 8883 is the IANA-assigned MQTT-over-TLS port; C++ drivers (unlike the
-    # Python SDK) do not auto-detect this and need the explicit flag.
-    if (
-        "CYBERWAVE_MQTT_USE_TLS" not in container_env
-        and "CYBERWAVE_MQTT_USE_TLS" not in explicit_params_env
-    ):
-        mqtt_port = container_env.get("CYBERWAVE_MQTT_PORT", "")
-        if mqtt_port == "8883":
-            container_env["CYBERWAVE_MQTT_USE_TLS"] = "true"
+    infer_mqtt_tls(container_env, explicit_params_env)
 
     container_env["CYBERWAVE_EDGE_CONFIG_DIR"] = "/app/.cyberwave"
 
@@ -982,9 +1004,7 @@ def _run_docker_image(
                 twin_uuid[:8],
                 ", ".join(usbip_device_args[1::2]),
             )
-        has_video_devices = any(
-            s._is_video_device_path(d) for d in macos_resolved_devices
-        )
+        has_video_devices = any(s._is_video_device_path(d) for d in macos_resolved_devices)
         if has_video_devices and not _macos_camera_stream_url:
             container_env.setdefault("CYBERWAVE_USBIP_VIDEO_TIMEOUT_SECS", "8")
 
@@ -1019,9 +1039,7 @@ def _run_docker_image(
                 severity="warning",
             )
         except Exception as exc:
-            logger.debug(
-                "Could not send macos_camera_not_configured alert: %s", exc
-            )
+            logger.debug("Could not send macos_camera_not_configured alert: %s", exc)
 
     if s._is_generic_speaker_driver_image(image):
         if _macos_audio_playback_url:
@@ -1035,9 +1053,7 @@ def _run_docker_image(
                 playback_rate is not None
                 and "CYBERWAVE_METADATA_AUDIO_SAMPLE_RATE" not in explicit_params_env
             ):
-                container_env.setdefault(
-                    "CYBERWAVE_METADATA_AUDIO_SAMPLE_RATE", str(playback_rate)
-                )
+                container_env.setdefault("CYBERWAVE_METADATA_AUDIO_SAMPLE_RATE", str(playback_rate))
             if (
                 playback_channels is not None
                 and "CYBERWAVE_METADATA_AUDIO_CHANNELS" not in explicit_params_env
@@ -1066,9 +1082,7 @@ def _run_docker_image(
                     severity="warning",
                 )
             except Exception as exc:
-                logger.debug(
-                    "Could not send macos_speaker_not_configured alert: %s", exc
-                )
+                logger.debug("Could not send macos_speaker_not_configured alert: %s", exc)
     elif _macos_audio_stream_url:
         container_env["CYBERWAVE_METADATA_AUDIO_DEVICE"] = _macos_audio_stream_url
         logger.info(
@@ -1080,16 +1094,12 @@ def _run_docker_image(
             bridge_rate is not None
             and "CYBERWAVE_METADATA_AUDIO_SAMPLE_RATE" not in explicit_params_env
         ):
-            container_env.setdefault(
-                "CYBERWAVE_METADATA_AUDIO_SAMPLE_RATE", str(bridge_rate)
-            )
+            container_env.setdefault("CYBERWAVE_METADATA_AUDIO_SAMPLE_RATE", str(bridge_rate))
         if (
             bridge_channels is not None
             and "CYBERWAVE_METADATA_AUDIO_CHANNELS" not in explicit_params_env
         ):
-            container_env.setdefault(
-                "CYBERWAVE_METADATA_AUDIO_CHANNELS", str(bridge_channels)
-            )
+            container_env.setdefault("CYBERWAVE_METADATA_AUDIO_CHANNELS", str(bridge_channels))
     elif (
         platform.system() == "Darwin"
         and s._is_generic_microphone_driver_image(image)
@@ -1112,9 +1122,7 @@ def _run_docker_image(
                 severity="warning",
             )
         except Exception as exc:
-            logger.debug(
-                "Could not send macos_microphone_not_configured alert: %s", exc
-            )
+            logger.debug("Could not send macos_microphone_not_configured alert: %s", exc)
 
     if service_env:
         container_env.update(service_env)
@@ -1133,9 +1141,7 @@ def _run_docker_image(
     params = s._ensure_linux_camera_docker_params(
         image,
         params,
-        {**host_env, **explicit_params_env, **container_env}.get(
-            "CYBERWAVE_METADATA_VIDEO_DEVICE"
-        ),
+        {**host_env, **explicit_params_env, **container_env}.get("CYBERWAVE_METADATA_VIDEO_DEVICE"),
     )
 
     env_vars: List[str] = []

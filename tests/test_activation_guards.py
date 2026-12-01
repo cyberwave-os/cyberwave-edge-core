@@ -458,7 +458,7 @@ class TestTheCapability:
         return sent["host_facts"]
 
     def test_every_edge_advertises_it(self, monkeypatch):
-        assert self._discover(monkeypatch)["capabilities"] == [driver_updates.CAPABILITY]
+        assert driver_updates.CAPABILITY in self._discover(monkeypatch)["capabilities"]
 
     def test_the_backend_reads_it_as_the_staging_capability(self):
         """The string the backend checks (`deployments.CAPABILITY`)."""

@@ -21,7 +21,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -369,6 +369,7 @@ class _ServiceSpec:
     # ``--env-file`` relative to CONFIG_DIR, for what must stay out of twin
     # metadata (robot IP, credentials).
     host_env_file: str | None = None
+    block_package: str | None = None
 
 
 _SERVICE_RESTART_POLICIES = frozenset({"no", "on-failure", "unless-stopped"})
@@ -1713,8 +1714,7 @@ def _specs_from_compose(
             overridden = _retag(resolved_image, pin_overrides[pinned_from])
             if overridden != resolved_image:
                 logger.info(
-                    "compose service %r: %s pinned by the image, overridden to %s "
-                    "(explicit %s)",
+                    "compose service %r: %s pinned by the image, overridden to %s (explicit %s)",
                     name,
                     resolved_image,
                     overridden,
@@ -1730,6 +1730,9 @@ def _specs_from_compose(
                 env=_service_env(service, subs, ros_domain),
                 params=params,
                 declared_image=image,
+                block_package=extension.get("block")
+                if isinstance(extension.get("block"), str)
+                else None,
                 prefer_gpu="runtime" not in service and bool(extension.get("prefer_gpu", False)),
                 gpu_spec=str(extension.get("gpu", "all")),
                 extra_networks=extra_networks,
@@ -1738,6 +1741,27 @@ def _specs_from_compose(
         )
 
     return specs, {}, []
+
+
+def services_for_twin_blocks(
+    twin_uuid: str, specs: list[_ServiceSpec], shared_env: dict[str, str]
+) -> list[_ServiceSpec]:
+    """Publish the active graph's resolved slots and omit defaults claimed on this edge."""
+    from . import blocks
+
+    slots = {
+        spec.block_package: replace(spec, env={**shared_env, **spec.env})
+        for spec in specs
+        if spec.block_package
+    }
+    skipped = blocks.set_twin_slots(twin_uuid, slots)
+    if not skipped:
+        return specs
+    return [
+        replace(spec, depends_on={k: v for k, v in spec.depends_on.items() if k not in skipped})
+        for spec in specs
+        if spec.name not in skipped
+    ]
 
 
 def select_driver_image(

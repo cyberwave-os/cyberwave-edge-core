@@ -144,6 +144,73 @@ def docker_inspect(container_name: str) -> Optional[dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def docker_inspect_containers(
+    container_names: Collection[str],
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Best-effort snapshots by name, including stopped containers, in one call.
+
+    Keep partial output when a listed container vanishes during the inspect.
+    Omitted names are not proof of absence; this helper is for health reporting.
+    """
+    names = set(container_names)
+    if not names:
+        return {}
+    if not docker_available():
+        return None
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", *sorted(names)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        payload = json.loads(result.stdout or "[]")
+    except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to inspect %d containers: %s", len(names), exc)
+        return None
+    if not isinstance(payload, list):
+        return None
+    snapshots = {}
+    for entry in payload:
+        if not isinstance(entry, dict) or not isinstance(entry.get("Name"), str):
+            continue
+        name = entry["Name"].removeprefix("/")
+        if name in names:
+            snapshots[name] = entry
+    return snapshots if snapshots or result.returncode == 0 else None
+
+
+def docker_container_exists(container_name: str) -> Optional[bool]:
+    """Whether an exact container name exists in any state; None on Docker errors.
+
+    Unlike ``docker_inspect``, a successful empty list proves absence. Filtering
+    by name also finds legacy containers without Cyberwave labels.
+    """
+    if not docker_available():
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--format",
+                "{{.Names}}",
+                "--filter",
+                f"name=^/{re.escape(container_name)}$",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Could not check existence of container %s: %s", container_name, exc)
+        return None
+    return container_name in {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
 def docker_image_exists_locally(image: str) -> bool:
     """Return True when Docker has *image* cached locally."""
     if not docker_available():

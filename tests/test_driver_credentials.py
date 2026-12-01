@@ -312,6 +312,7 @@ def _launch_env(
     *,
     child_camera_twin_uuids: list[str] | None = None,
     credential_calls: list[dict[str, Any]] | None = None,
+    params: list[str] | None = None,
 ) -> list[str]:
     """Run ``_run_docker_image`` with docker stubbed; return the docker argv."""
     from cyberwave_edge_core import driver_launcher, startup
@@ -366,7 +367,7 @@ def _launch_env(
     monkeypatch.setattr(startup, "DriverStartingAlertContext", _Alert)
     ok = driver_launcher._run_docker_image(
         "cyberwaveos/test-driver:latest",
-        [],
+        params or [],
         twin_uuid=TWIN,
         token=EDGE_TOKEN,
         child_camera_twin_uuids=child_camera_twin_uuids,
@@ -411,6 +412,22 @@ def test_launcher_legacy_keeps_edge_token(monkeypatch, tmp_path: Path) -> None:
     assert not any("driver_tokens" in arg for arg in argv)
 
 
+@pytest.mark.parametrize("flag", [None, "false", ""])
+def test_launcher_tls_inference_preserves_explicit_docker_flags(
+    monkeypatch, tmp_path: Path, flag: str | None
+) -> None:
+    monkeypatch.setenv("CYBERWAVE_MQTT_PORT", "8883")
+    monkeypatch.delenv("CYBERWAVE_MQTT_USE_TLS", raising=False)
+    params = [] if flag is None else ["-e", f"CYBERWAVE_MQTT_USE_TLS={flag}"]
+    argv = _launch_env(
+        monkeypatch, tmp_path, dc.DriverCredential(EDGE_TOKEN, scoped=False), params=params
+    )
+    assert argv, "launch failed"
+    assert [arg for arg in argv if arg.startswith("CYBERWAVE_MQTT_USE_TLS=")] == [
+        f"CYBERWAVE_MQTT_USE_TLS={'true' if flag is None else flag}"
+    ]
+
+
 def test_launcher_refuses_in_strict_without_token(monkeypatch, tmp_path: Path) -> None:
     assert _launch_env(monkeypatch, tmp_path, None) == []
 
@@ -436,7 +453,9 @@ def test_launcher_refuses_a_scoped_driver_when_masking_fails(monkeypatch, tmp_pa
         ("legacy", True, None),
     ],
 )
-def test_launcher_resolves_the_mode_per_image(monkeypatch, tmp_path: Path, configured, label, expected) -> None:
+def test_launcher_resolves_the_mode_per_image(
+    monkeypatch, tmp_path: Path, configured, label, expected
+) -> None:
     from types import SimpleNamespace
 
     from cyberwave_edge_core import driver_launcher

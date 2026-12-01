@@ -1411,17 +1411,26 @@ def _drive_pull_via_subprocess(
         )
 
 
-def _run_docker_pull(image: str, *, timeout: int) -> None:
-    """``docker pull`` *image* without progress fan-out, with the anonymous retry."""
+def _run_docker_pull(image: str, *, timeout: int, deadline: Optional[float] = None) -> None:
+    """Pull without progress fan-out, retrying a rejected login anonymously.
+
+    ``timeout`` caps each attempt. An optional monotonic ``deadline`` also caps
+    both attempts together; existing callers retain their per-attempt timeout.
+    """
 
     def _attempt(anonymous: bool) -> None:
         with _docker_cli_env(anonymous=anonymous) as env:
+            remaining: float = timeout
+            if deadline is not None:
+                remaining = min(timeout, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd=["docker", "pull", image], timeout=timeout)
             subprocess.run(
                 ["docker", "pull", image],
                 check=True,
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=remaining,
                 env=env,
             )
 

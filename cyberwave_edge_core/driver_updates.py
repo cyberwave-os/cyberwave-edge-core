@@ -35,6 +35,7 @@ from typing import Any, Mapping, Optional
 
 from . import driver_update_state as state
 from .docker_helpers import docker_available, docker_data_root
+from .edge_status import GONE, SENT, post_edge_status
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +219,6 @@ class StatusReporter:
     def __init__(self, request_id: str) -> None:
         self.request_id = request_id
         self.superseded = False
-        self._edge_uuid: Optional[str] = None
         self._last_progress = 0.0
 
     def send(
@@ -230,8 +230,6 @@ class StatusReporter:
         error: Optional[str] = None,
         observed: Optional[Mapping[str, str]] = None,
     ) -> bool:
-        from . import startup
-
         body: dict[str, Any] = {"phase": phase}
         if progress is not None:
             body["progress"] = dict(progress)
@@ -241,34 +239,16 @@ class StatusReporter:
             body["error_code"] = error_code
         if error is not None:
             body["error"] = error
-        try:
-            token = startup.load_token()
-            if not token:
-                return False
-            client = startup._build_cyberwave_client(token)
-            if self._edge_uuid is None:
-                self._edge_uuid = startup._resolve_edge_uuid(token)
-            if not self._edge_uuid:
-                return False
-            api = client.api.api_client
-            param = api.param_serialize(
-                method="POST",
-                resource_path="/api/v1/edges/{uuid}/driver-deployments/{request_id}/status",
-                path_params={"uuid": self._edge_uuid, "request_id": self.request_id},
-                body=body,
-                auth_settings=["CustomTokenAuthentication"],
-            )
-            response = api.call_api(*param)
-            response.read()
-            api.response_deserialize(response_data=response, response_types_map={"200": "object"})
+        result = post_edge_status(
+            "/api/v1/edges/{uuid}/driver-deployments/{request_id}/status",
+            {"request_id": self.request_id},
+            body,
+        )
+        if result == GONE:
+            logger.info("Deployment %s is gone on the backend; dropping it", self.request_id)
+            self.superseded = True
             return True
-        except Exception as exc:
-            if getattr(exc, "status", None) == 404:
-                logger.info("Deployment %s is gone on the backend; dropping it", self.request_id)
-                self.superseded = True
-                return True
-            logger.warning("Could not report %s for %s: %s", phase, self.request_id, exc)
-            return False
+        return result == SENT
 
     def progress(
         self, done: int, total: int, bytes_done: int, bytes_total: int, *, force: bool = False
@@ -401,7 +381,8 @@ def stage(request: StageRequest, reporter: StatusReporter) -> None:
     # against the periodic image cleanup: those already here as well as those to be pulled.
     if not all([state.record_pull(image.image) for image in images]):
         raise StageError(
-            UNKNOWN, "Could not record the release's images as in use, so they are not safe to stage"
+            UNKNOWN,
+            "Could not record the release's images as in use, so they are not safe to stage",
         )
     missing = [image for image in images if not _is_verified(image)]
     logger.info(
@@ -484,7 +465,9 @@ def _run(request: StageRequest) -> None:
         delivered = reporter.send("failed", error_code=exc.code, error=str(exc))
     except Exception as exc:
         logger.exception("Staging %s failed unexpectedly", request.request_id)
-        delivered = reporter.send("failed", error_code=UNKNOWN, error=f"{type(exc).__name__}: {exc}")
+        delivered = reporter.send(
+            "failed", error_code=UNKNOWN, error=f"{type(exc).__name__}: {exc}"
+        )
     if not delivered:
         # The backend still thinks this is pending and will send it again; let it through.
         startup.forget_edge_command(STAGE_COMMAND, request.request_id)

@@ -48,6 +48,7 @@ from rich.console import Console
 # Re-exported because DRIVER_CONTAINER_PREFIX was defined here historically and
 # other modules still read it off ``startup``.
 from . import (
+    blocks,
     driver_activation,
     driver_update_state,
     driver_updates,
@@ -4423,6 +4424,13 @@ def resolve_twin_driver_specs(
                 refreshed_images=refreshed_images,
                 refresh=refresh,
             )
+        if multi is not None:
+            svc_specs, shared_env, shared_params = multi
+            multi = (
+                services_for_twin_blocks(twin_uuid, svc_specs, shared_env),
+                shared_env,
+                shared_params,
+            )
     except (RuntimeError, ValueError) as exc:
         # A declared bundle must not degrade to intelligence defaults,
         # but its failure (an unusable image graph, or invalid inline
@@ -4491,6 +4499,7 @@ def resolve_twin_driver_specs(
     driver_image = _resolve_driver_image_tag(driver_image)
     driver_image = _maybe_rewrite_jetson_tag(driver_image, twin.name)
 
+    blocks.set_twin_slots(twin_uuid, {})
     return [
         _DriverSpec(
             twin=twin,
@@ -4533,6 +4542,7 @@ def _alert_unresolved_driver(twin: Any, twin_uuid: str, error: DriverResolutionE
         )
 
 
+@blocks.defer_during_driver_start()
 def fetch_and_run_twin_drivers(
     token: str,
     environment_uuid: str,
@@ -4577,6 +4587,7 @@ def fetch_and_run_twin_drivers(
     # List twins for the environment via the SDK
     twins = client.twins.list(environment_id=environment_uuid)
     if not twins:
+        blocks.retain_linked_twins(set())
         logger.info("No twins found for environment %s", environment_uuid)
         return []
 
@@ -4623,6 +4634,8 @@ def fetch_and_run_twin_drivers(
                 child_registry_ids_by_parent.setdefault(attach_to, set()).add(child_registry_id)
         if attach_to and _twin_has_rgb_sensor(asset):
             camera_children_by_parent.setdefault(attach_to, []).append(twin_uuid)
+
+    blocks.retain_linked_twins(linked_twin_uuids)
 
     # Docking is a scene relationship, not driver ownership. A docked camera is
     # left to its parent only when the parent's selected image opens camera
@@ -5587,6 +5600,7 @@ from .driver_selection import (  # noqa: E402
 )
 from .driver_selection import (  # noqa: E402
     get_image_declared_services as get_image_declared_services,
+    services_for_twin_blocks,
 )
 from .driver_selection import (  # noqa: E402
     select_driver_shared_env as select_driver_shared_env,
@@ -5725,7 +5739,7 @@ def _post_host_facts_once(token: str, watchdog: Optional[Any] = None) -> bool:
             if layers:
                 facts["watchdog_layers"] = list(layers)
 
-    facts["capabilities"] = [driver_updates.CAPABILITY]
+    facts["capabilities"] = [driver_updates.CAPABILITY, blocks.CAPABILITY]
 
     hostname = socket.gethostname() or ""
     try:
@@ -5757,6 +5771,12 @@ def _post_host_facts_once(token: str, watchdog: Optional[Any] = None) -> bool:
                     command.get("command") if isinstance(command, dict) else "?",
                     command.get("request_id") if isinstance(command, dict) else "?",
                 )
+        # A list (even empty) is the full desired set; null means the
+        # organization has no blocks, so block containers are left alone.
+        try:
+            blocks.on_discover((result or {}).get("blocks"), token)
+        except Exception:
+            logger.exception("Blocks from /discover failed")
         network_interfaces = facts.get("network_interfaces")
         if network_interfaces:
             try:
@@ -6350,6 +6370,7 @@ def _register_builtin_edge_commands() -> None:
     register_edge_command(
         driver_activation.ACTIVATE_COMMAND, driver_activation.handle_activate_command
     )
+    register_edge_command(blocks.ENSURE_COMMAND, blocks.handle_ensure_blocks)
     for command in remote_access.COMMANDS:
         # ``handle_command`` is looked up per call so tests can patch it.
         register_edge_command(
@@ -7734,6 +7755,7 @@ def degraded_startup_pending() -> bool:
     return _DEGRADED_STARTUP_PENDING
 
 
+@blocks.defer_during_driver_start()
 def retry_degraded_startup(
     *, resource_monitor: Optional[Any] = None, watchdog: Optional[Any] = None
 ) -> bool:
@@ -7837,6 +7859,7 @@ def retry_degraded_startup(
     return True
 
 
+@blocks.defer_during_driver_start()
 def run_startup_checks(
     *,
     resource_monitor: Optional[Any] = None,
@@ -8911,6 +8934,11 @@ def run_runtime_loop(
         # Cloud steps from here on are skipped while the breaker is open
         # (see note_cloud_failure): each would wait out its timeouts.
         _end_cloud_pause_on_mqtt_reconnect()
+        if not cloud_reconciliation_paused():
+            try:
+                blocks.report_health()
+            except Exception:
+                logger.exception("Unexpected error reporting block health")
         deferred_done = False
         if cloud_reconciliation_paused():
             logger.debug("Backend unreachable; skipping cloud reconciliation this tick")
