@@ -98,7 +98,7 @@ def docker_rm(container_name: str, *, timeout: int = 30) -> bool:
 
 
 def docker_stop(container_name: str, *, timeout: int = 30) -> bool:
-    """Stop a container gracefully. Returns True on success or not-running."""
+    """Stop a container gracefully. Allow two seconds to confirm a timed-out stop."""
     if not docker_available():
         return False
     try:
@@ -112,7 +112,22 @@ def docker_stop(container_name: str, *, timeout: int = 30) -> bool:
         return True
     except subprocess.CalledProcessError:
         return True
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except subprocess.TimeoutExpired:
+        # Docker can finish the stop after its CLI has lost the reply. Wait for
+        # the daemon to confirm exit before the worker records a deliberate stop.
+        try:
+            result = subprocess.run(
+                ["docker", "wait", container_name],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            logger.warning("Could not confirm stop of container %s: %s", container_name, exc)
+            return False
+        return result.stdout.strip().isdigit()
+    except OSError as exc:
         logger.warning("Failed to stop container %s: %s", container_name, exc)
         return False
 

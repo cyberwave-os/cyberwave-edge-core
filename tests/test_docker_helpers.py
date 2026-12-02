@@ -181,6 +181,25 @@ class TestDockerRm:
 
 
 class TestDockerStop:
+    def test_confirms_daemon_exit_after_client_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dh.shutil, "which", lambda name: "/usr/bin/docker")
+        calls = []
+
+        def late_reply(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            calls.append((argv, kwargs["timeout"]))
+            if argv[1] == "stop":
+                raise subprocess.TimeoutExpired(argv, 30)
+            return subprocess.CompletedProcess(argv, 0, stdout="143\n")
+
+        monkeypatch.setattr(dh.subprocess, "run", late_reply)
+        assert dh.docker_stop("my_container") is True
+        assert calls == [
+            (["docker", "stop", "my_container"], 30),
+            (["docker", "wait", "my_container"], 2),
+        ]
+
     def test_returns_false_when_docker_unavailable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(dh.shutil, "which", lambda name: None)
         assert dh.docker_stop("my_container") is False
